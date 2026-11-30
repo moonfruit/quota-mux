@@ -43,6 +43,9 @@ func serve(parent context.Context, path string, output io.Writer) error {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	svc := service.New(cfg, collect.New())
+	if err := svc.RestoreCache(); err != nil {
+		fmt.Fprintln(output, "quota-mux:", err)
+	}
 	server := &http.Server{Handler: svc.Handler(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10}
 	workerDone := make(chan struct{})
 	go func() { svc.Run(ctx); close(workerDone) }()

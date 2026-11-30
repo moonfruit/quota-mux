@@ -9,6 +9,7 @@ import (
 	"quota-mux/internal/config"
 	"quota-mux/internal/quota"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -20,7 +21,7 @@ func (f collectorFunc) Collect(ctx context.Context, s config.Source) (quota.Read
 	return f(ctx, s)
 }
 func cfg() config.Config {
-	return config.Config{APIToken: "local-secret", RefreshInterval: 10 * time.Millisecond, Timeout: time.Second, MaxStale: time.Minute, Sources: []config.Source{{ID: "a", Label: "A", Type: "minimax", Enabled: true, APIKey: "account-secret"}, {ID: "b", Label: "B", Type: "glm", Enabled: true}}}
+	return config.Config{APIToken: "local-secret", RefreshInterval: 10 * time.Millisecond, ActiveRefreshInterval: time.Hour, IdleRefreshInterval: 2 * time.Hour, ActivityWindow: time.Hour, Timeout: time.Second, MaxStale: time.Minute, Sources: []config.Source{{ID: "a", Label: "A", Type: "minimax", Enabled: true, APIKey: "account-secret"}, {ID: "b", Label: "B", Type: "glm", Enabled: true}}}
 }
 func sample(p float64) quota.Reading {
 	return quota.Reading{Windows: []quota.Window{{ID: "w", Kind: "session", Label: "5h", UsedPercent: p, ResetsAt: "2026-12-01T00:00:00Z"}}, Boosts: map[string]float64{"w": 2000}}
@@ -65,7 +66,7 @@ func TestSnapshotLifecycleIsolationAndNoMutation(t *testing.T) {
 }
 func TestHTTPContractAuthAndMethods(t *testing.T) {
 	c := cfg()
-	c.Sources[0].ProviderInstanceID = "claude:minimax"
+	c.Sources[0].ProviderInstanceID = "claudeAgent_minimax"
 	s := New(c, nil)
 	s.record(0, time.Now(), sample(25), nil)
 	for _, tc := range []struct {
@@ -94,7 +95,7 @@ func TestHTTPContractAuthAndMethods(t *testing.T) {
 			}
 			accounts := body["accounts"].([]any)
 			a := accounts[0].(map[string]any)
-			if a["providerInstanceId"] != "claude:minimax" || a["id"] != "a" {
+			if a["providerInstanceId"] != "claudeAgent_minimax" || a["id"] != "a" {
 				t.Fatal(a)
 			}
 			if _, ok := accounts[1].(map[string]any)["windows"].([]any); !ok {
@@ -104,6 +105,23 @@ func TestHTTPContractAuthAndMethods(t *testing.T) {
 			if win["usedPercent"] != float64(25) || win["kind"] != "session" || win["resetsAt"] != "2026-12-01T00:00:00Z" {
 				t.Fatal(win)
 			}
+		}
+	}
+}
+
+func TestHTTPProviderAssociationFromConfig(t *testing.T) {
+	c, err := config.Parse([]byte(`{"sources":[{"id":"antigravity","type":"antigravity"},{"id":"account-2","type":"minimax","api_key":"test-key","provider_instance_id":"claudeAgent_minimax"},{"id":"standalone","type":"antigravity","provider_instance_id":""}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := request(t, New(c, nil), "/v1/usage", "")
+	var response quota.Response
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &response) != nil {
+		t.Fatal("invalid quota response")
+	}
+	for i, want := range []string{"antigravity", "claudeAgent_minimax", ""} {
+		if response.Accounts[i].ProviderInstanceID != want {
+			t.Fatalf("account %d provider = %q, want %q", i, response.Accounts[i].ProviderInstanceID, want)
 		}
 	}
 }
@@ -127,51 +145,230 @@ func TestHTTPResponseLimitAndEmptyAccounts(t *testing.T) {
 		t.Fatal("oversized JSON emitted")
 	}
 }
-func TestIndependentWorkersQuickReadsAndCancellation(t *testing.T) {
-	slowStarted := make(chan struct{})
-	var fastCalls atomic.Int32
-	var active atomic.Int32
+
+func startTestService(t *testing.T, s *Service) context.CancelFunc {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { s.Run(ctx); close(done) }()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Error("shutdown did not cancel probe")
+		}
+	})
+	return cancel
+}
+func request(t *testing.T, s *Service, path, token string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, path, nil)
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, req)
+	return w
+}
+func awaitState(t *testing.T, s *Service, i int, state string) {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		_, status := s.Snapshot(time.Now())
+		if status[i].State == state {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("source %d never reached %s", i, state)
+}
+func ageAttempt(s *Service, i int) {
+	// Simulate elapsed cooldown without making the suite wait for wall-clock TTLs.
+	s.mu.Lock()
+	s.entries[i].attempt = time.Now().Add(-max(s.cfg.RefreshInterval, s.cfg.ActiveRefreshInterval) - time.Second)
+	s.mu.Unlock()
+}
+func TestStartupAndIdlePollingWithoutUsageRequests(t *testing.T) {
 	c := cfg()
-	c.RefreshInterval = time.Millisecond
+	c.Sources = c.Sources[:1]
+	c.RefreshInterval = 10 * time.Millisecond
+	c.ActiveRefreshInterval = 20 * time.Millisecond
+	c.IdleRefreshInterval = 40 * time.Millisecond
+	calls := make(chan time.Time, 16)
+	s := New(c, collectorFunc(func(context.Context, config.Source) (quota.Reading, error) {
+		calls <- time.Now()
+		return sample(25), nil
+	}))
+	startTestService(t, s)
+	previous := awaitCall(t, calls)
+	request(t, s, "/healthz", "")
+	request(t, s, "/v1/status", "local-secret")
+	for range 2 {
+		now := awaitCall(t, calls)
+		if now.Sub(previous) < c.IdleRefreshInterval {
+			t.Fatal("idle polling used active cadence")
+		}
+		previous = now
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if !s.activeUntil.IsZero() {
+		t.Fatal("diagnostics activated fast polling")
+	}
+}
+
+func awaitCall(t *testing.T, calls <-chan time.Time) time.Time {
+	t.Helper()
+	select {
+	case now := <-calls:
+		return now
+	case <-time.After(time.Second):
+		t.Fatal("scheduled probe did not run")
+		return time.Time{}
+	}
+}
+
+func TestUsageRequestsActivatePollingAndCoalesce(t *testing.T) {
+	c := cfg()
+	c.Sources = c.Sources[:1]
+	c.APIToken = ""
+	c.RefreshInterval = 20 * time.Millisecond
+	c.ActiveRefreshInterval = 40 * time.Millisecond
+	c.ActivityWindow = time.Hour
+	calls := make(chan time.Time, 32)
+	s := New(c, collectorFunc(func(context.Context, config.Source) (quota.Reading, error) {
+		calls <- time.Now()
+		return sample(25), nil
+	}))
+	startTestService(t, s)
+	previous := awaitCall(t, calls)
+	awaitState(t, s, 0, "ok")
+	var wg sync.WaitGroup
+	for range 30 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if request(t, s, "/v1/usage", "").Code != 200 {
+				t.Error("local request rejected")
+			}
+		}()
+	}
+	wg.Wait()
+	// No further HTTP reads: active polling must sustain itself.
+	for range 3 {
+		now := awaitCall(t, calls)
+		if now.Sub(previous) < c.ActiveRefreshInterval {
+			t.Fatal("requests bypassed polling interval")
+		}
+		previous = now
+	}
+}
+
+func TestPendingResetTimerFiresWithoutAnotherRequest(t *testing.T) {
+	c := cfg()
+	c.Sources = c.Sources[:1]
+	c.RefreshInterval = 40 * time.Millisecond
+	calls := make(chan time.Time, 4)
+	s := New(c, collectorFunc(func(context.Context, config.Source) (quota.Reading, error) {
+		calls <- time.Now()
+		return sample(25), nil
+	}))
+	// The previous probe straddled the reset; its cooldown has just begun.
+	now := time.Now()
+	s.entries[0].attempt = now
+	s.entries[0].started = now.Add(-2 * time.Second)
+	s.entries[0].reading.Windows = []quota.Window{{ResetsAt: now.Add(-time.Second).Format(time.RFC3339Nano)}}
+	startTestService(t, s)
+	fired := awaitCall(t, calls)
+	if fired.Sub(now) < c.RefreshInterval {
+		t.Fatal("boundary probe ignored cooldown")
+	}
+}
+
+func TestIndependentInflightRefreshAndCancellation(t *testing.T) {
+	c := cfg()
+	c.RefreshInterval = time.Hour
+	slowStarted := make(chan struct{})
+	var slowCalls, fastCalls atomic.Int32
 	s := New(c, collectorFunc(func(ctx context.Context, src config.Source) (quota.Reading, error) {
 		if src.ID == "a" {
-			close(slowStarted)
+			if slowCalls.Add(1) == 1 {
+				close(slowStarted)
+			}
 			<-ctx.Done()
 			return quota.Reading{}, ctx.Err()
 		}
-		if active.Add(1) != 1 {
-			t.Error("overlapping collection")
-		}
-		defer active.Add(-1)
 		fastCalls.Add(1)
 		return sample(50), nil
 	}))
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	done := make(chan struct{})
-	go func() { s.Run(ctx); close(done) }()
+	cancel := startTestService(t, s)
+	before := time.Now()
+	request(t, s, "/v1/usage", "local-secret")
+	if time.Since(before) > 100*time.Millisecond {
+		t.Fatal("HTTP waited on slow probe")
+	}
 	select {
 	case <-slowStarted:
 	case <-time.After(time.Second):
-		t.Fatal("not started immediately")
+		t.Fatal("startup did not start probe")
+	}
+	awaitState(t, s, 1, "ok")
+	ageAttempt(s, 0)
+	ageAttempt(s, 1)
+	for range 30 {
+		request(t, s, "/v1/usage", "local-secret")
 	}
 	deadline := time.Now().Add(time.Second)
 	for fastCalls.Load() < 2 && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
 	}
-	if fastCalls.Load() < 2 {
-		t.Fatal("slow source blocked fast one")
-	}
-	before := time.Now()
-	s.Snapshot(before)
-	if time.Since(before) > 100*time.Millisecond {
-		t.Fatal("snapshot blocked on probe")
+	if fastCalls.Load() != 2 || slowCalls.Load() != 1 {
+		t.Fatal("slow account blocked fast account or duplicated inflight work")
 	}
 	cancel()
-	select {
-	case <-done:
-	case <-time.After(time.Second):
-		t.Fatal("shutdown did not cancel probe")
+}
+func TestFailedRequestRespectsCooldown(t *testing.T) {
+	c := cfg()
+	c.Sources = c.Sources[:1]
+	c.RefreshInterval = time.Hour
+	var calls atomic.Int32
+	s := New(c, collectorFunc(func(context.Context, config.Source) (quota.Reading, error) {
+		calls.Add(1)
+		return quota.Reading{}, errors.New("secret")
+	}))
+	startTestService(t, s)
+	request(t, s, "/v1/usage", "local-secret")
+	awaitState(t, s, 0, "error")
+	for range 20 {
+		request(t, s, "/v1/usage", "local-secret")
+	}
+	time.Sleep(20 * time.Millisecond)
+	if calls.Load() != 1 {
+		t.Fatal("failure caused a retry storm")
+	}
+	ageAttempt(s, 0)
+	request(t, s, "/v1/usage", "local-secret")
+	deadline := time.Now().Add(time.Second)
+	for calls.Load() != 2 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if calls.Load() != 2 {
+		t.Fatal("failed source never retried on demand")
+	}
+}
+func TestUnauthorizedAndInvalidMethodCannotActivatePolling(t *testing.T) {
+	s := New(cfg(), nil)
+	request(t, s, "/v1/usage", "")
+	request(t, s, "/healthz", "")
+	request(t, s, "/v1/status", "local-secret")
+	r := httptest.NewRequest(http.MethodPost, "/v1/usage", nil)
+	r.Header.Set("Authorization", "Bearer local-secret")
+	s.Handler().ServeHTTP(httptest.NewRecorder(), r)
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if !s.activeUntil.IsZero() {
+		t.Fatal("non-usage read activated polling")
 	}
 }
 func TestWorkerTimeoutIsObservable(t *testing.T) {
@@ -183,26 +380,11 @@ func TestWorkerTimeoutIsObservable(t *testing.T) {
 		<-ctx.Done()
 		return quota.Reading{}, ctx.Err()
 	}))
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	done := make(chan struct{})
-	go func() { s.Run(ctx); close(done) }()
-	deadline := time.Now().Add(time.Second)
-	for {
-		_, st := s.Snapshot(time.Now())
-		if st[0].State == "error" {
-			if st[0].Error != "timeout" {
-				t.Fatal(st)
-			}
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("timeout missing")
-		}
-		time.Sleep(time.Millisecond)
+	startTestService(t, s)
+	request(t, s, "/v1/usage", "local-secret")
+	awaitState(t, s, 0, "error")
+	_, st := s.Snapshot(time.Now())
+	if st[0].Error != "timeout" {
+		t.Fatal(st)
 	}
-	cancel()
-	<-done
 }
-
-var _ = http.MethodGet

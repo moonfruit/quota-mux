@@ -6,7 +6,7 @@
 
 订阅源与 API Key 全部由配置文件管理，不读取或回退到环境变量。MiniMax、GLM 允许配置多个账号；各账号有稳定 ID、独立 Key、采集状态及缓存。Antigravity 初期使用本机 agy 已登录账号，不实现自动登录或账号切换。
 
-不实现模型请求代理、Key 轮换、用量计费、数据库、管理界面或修改 T3 Code 本身。本项目未初始化 Git，当前阶段不创建提交或发布。
+不实现模型请求代理、Key 轮换、用量计费、数据库、管理界面或修改 T3 Code 本身。初版已按用户要求建立本地 Git 仓库并提交；后续修改不自动推送或发布。
 
 ## 已核实的依据
 
@@ -22,7 +22,7 @@
 ## 实现方式选择
 
 1. **按 API 请求实时采集**：结构简单，但 agy 和网络请求可能触发 T3 Code 的 10 秒超时，并重复查询上游。
-2. **后台采集、内存快照（建议）**：启动立即采集，随后定时刷新；API 只返回内存中的结果，订阅源之间互不阻塞。
+2. **异步采集、内存快照（采用）**：启动采集后采用空闲/活跃自适应刷新，并在已知额度重置后尽早采集；API 返回内存中的结果，订阅源之间互不阻塞。
 3. **定时任务写文件、独立 HTTP 服务**：可跨进程共享，但增加部署和状态同步成本，当前没有需求。
 
 用户于 2026-11-30 确认继续，按方案 2 及以下默认值实施。
@@ -34,36 +34,23 @@
 ```json
 {
   "listen": "127.0.0.1:8787",
-  "api_token": "replace-with-local-access-token",
-  "refresh_interval": "60s",
+  "refresh_interval": "1m",
+  "active_refresh_interval": "5m",
+  "idle_refresh_interval": "1h",
+  "activity_window": "1h",
   "timeout": "30s",
-  "max_stale": "15m",
+  "max_stale": "2h",
   "sources": [
     {
-      "id": "agy-local",
+      "id": "antigravity",
       "type": "antigravity",
       "label": "Antigravity",
-      "enabled": true,
-      "binary": "/opt/homebrew/bin/agy"
+      "enabled": true
     },
     {
-      "id": "minimax-personal",
+      "id": "claudeAgent_minimax",
       "type": "minimax",
       "label": "MiniMax 个人",
-      "enabled": true,
-      "api_key": "replace-with-personal-key"
-    },
-    {
-      "id": "minimax-team",
-      "type": "minimax",
-      "label": "MiniMax 团队",
-      "enabled": false,
-      "api_key": ""
-    },
-    {
-      "id": "glm-personal",
-      "type": "glm",
-      "label": "GLM（实验性）",
       "enabled": false,
       "api_key": ""
     }
@@ -71,9 +58,9 @@
 }
 ```
 
-源可以额外配置 `provider_instance_id`，映射到 T3 Code 已存在的 provider instance；不配置时作为独立额度账号显示，不猜测实例 ID。MiniMax / GLM 支持可选 `endpoint` 完整 URL，默认使用现有脚本里的国内接口，其他站点仅表示可配置，不承诺已验证。
+源省略 `provider_instance_id` 时默认使用源 `id`；显式配置优先，显式空字符串则独立展示。有效关联 ID 须满足 T3 的 64 字符 slug 约束。MiniMax / GLM 支持可选 `endpoint` 完整 URL，默认使用已核实的国内接口，其他站点仅表示可配置，不承诺已验证。
 
-`binary` 默认 `agy`，直接执行固定参数，不经过 shell，也不接收 API 调用者提供的命令。API Key 不从环境变量读取；agy 自身继续使用本机已有登录状态，而不是让 quota-mux 处理其凭据。
+`binary` 可省略，运行时先从 PATH 查找 agy，失败再依次检查 `/opt/homebrew/bin/agy`、`/usr/local/bin/agy`、`/usr/bin/agy`、`~/.local/bin/agy`、`~/bin/agy`。显式配置时不回退。直接执行固定参数，不经过 shell，也不接收 API 调用者提供的命令。API Key 不从环境变量读取；agy 自身继续使用本机已有登录状态，而不是让 quota-mux 处理其凭据。
 
 提供无真实 Key 的 `config.example.json`；真实 `config.json` 加入忽略规则，文档建议权限为 0600。日志和 HTTP 响应不输出 Key、Authorization、上游原始错误体或命令 stderr。
 
@@ -92,7 +79,7 @@
         {
           "id": "general-5h",
           "kind": "session",
-          "label": "general · 5h",
+          "label": "General · 5h",
           "usedPercent": 25,
           "resetsAt": "2026-11-30T08:00:00Z"
         }
@@ -102,7 +89,7 @@
 }
 ```
 
-一个启用订阅源对应一个 account，源内的模型组对应不同 windows。window.kind 仅使用 `session` / `weekly` / `monthly` / `other`，usedPercent 必须为 0–100 的有限数。可选 providerInstanceId 直接来自配置；时间使用 RFC 3339。不返回未知的模型绑定字段。
+一个启用订阅源对应一个 account，源内的模型组对应不同 windows。window.kind 仅使用 `session` / `weekly` / `monthly` / `other`，usedPercent 必须为 0–100 的有限数。可选 providerInstanceId 来自显式配置或默认的源 id；时间使用 RFC 3339。不返回未知的模型绑定字段。
 
 另提供 `GET /healthz` 表示进程可用，以及 `GET /v1/status` 查看各源 `pending` / `ok` / `stale` / `error`、最近成功与尝试时间、经脱敏的错误分类及 MiniMax 加成信息。诊断接口与额度接口共用 Bearer token；健康检查仅返回最少状态。配置了 api_token 时必须匹配，未配置仅允许绑定 loopback。
 
@@ -115,7 +102,7 @@ T3 Code 的配置示例：
       "kind": "http",
       "label": "Quota Mux",
       "url": "http://127.0.0.1:8787/v1/usage",
-      "managementKey": "replace-with-local-access-token",
+      "managementKey": "",
       "enabled": true
     }
   }
@@ -130,15 +117,15 @@ T3 Code 的配置示例：
 
 使用有超时和输出大小限制的子进程执行指定命令，检查退出码、status 和 command.name，然后解析结构化 groups/buckets，不解析人类可读 response 文本。`usedPercent = (1 - remaining_fraction) × 100`；weekly 映射 weekly，5h 映射 session，其余明确映射 other。
 
-保留 bucket.id 作为窗口稳定 ID，用 group.name 和 bucket.name 构成标签。校验 fraction 在 0–1 范围内，异常数据作为失败而非伪装成 0%。缺失及 Unix epoch 的重置时间不输出（实测未使用的窗口可能返回 1970-01-01）。
+保留 bucket.id 作为窗口稳定 ID；已知窗口按 Gemini · 5h、Gemini · Weekly、Claude · 5h、Claude · Weekly 排列并命名，未知窗口保留在后面。校验 fraction 在 0–1 范围内，异常数据作为失败而非伪装成 0%。缺失及 Unix epoch 的重置时间不输出（实测未使用的窗口可能返回 1970-01-01）。
 
 ### MiniMax（完整，多账号）
 
-默认 GET `https://www.minimaxi.com/v1/api/openplatform/coding_plan/remains`，每个源使用自己的 Bearer Key。检查 HTTP 状态及 `base_resp.status_code == 0`，保留全部返回模型组。
+默认 GET `https://www.minimaxi.com/v1/token_plan/remains`，每个源使用自己的 Bearer Key。检查 HTTP 状态及 `base_resp.status_code == 0`，保留全部返回模型组。
 
 5h 和 weekly 分别读取 `current_interval_remaining_percent`、`current_weekly_remaining_percent`，T3 Code 的 `usedPercent = 100 - remaining_percent`。这表示当前总配额已用比例；不能照搬旧脚本中按基础额度计算、加成后可能超过 100% 的展示值。
 
-`*_boost_permille` 用于诊断数据，缺失按 1000；`remains_time` / `weekly_remains_time` 按毫秒转换为采集时刻起算的绝对重置时间。已废弃的 *_count 字段完全不参与额度计算。缺失字段不默认成“额度耗尽”；没有任何有效窗口的响应视为失败。
+`*_boost_permille` 用于诊断数据，缺失按 1000；正值 `remains_time` / `weekly_remains_time` 按毫秒转换为采集时刻起算的绝对重置时间。零倒计时不提供未来重置点，防止每次读取都产生新边界而持续最小间隔刷新。已废弃的 *_count 字段完全不参与额度计算。缺失字段不默认成“额度耗尽”；没有任何有效窗口的响应视为失败。
 
 ### GLM（实验性，多账号）
 
@@ -148,7 +135,11 @@ usage 为零、字段缺失或无法解释的条目不能伪造额度；无有�
 
 ## 调度与故障
 
-每个源独立循环、启动立即采集；单源不允许重叠采集，下一次在完成后等待 refresh_interval。上游 HTTP、子进程分别受 timeout 限制，退出时通过 context 取消。内存快照由锁保护，HTTP 处理不等待上游。
+启动时恢复用户缓存目录中的 quota-mux/cache.json，只有缺少有效记录或已到期的源才采集。默认目录取绝对路径的 XDG_CACHE_HOME，未设置、为空或是相对路径时回退到 ~/.cache（macOS 同样适用）。cache_file 显式配置优先，相对路径以配置文件目录为基准，空字符串关闭磁盘缓存；不展开配置值中的 ~ 或环境变量。缓存保存窗口、采集时间、失败分类、活跃期和中断恢复截止时间，并按记录继续原有调度。默认空闲间隔 1h；每次有效 `GET /v1/usage` 将活跃期延长到此后 1h，期间每 5m 刷新。定时器根据下一次周期刷新、活跃期结束和所有窗口的 resetsAt 调度，重置后预留 1s 余量尽早补刷。每源任何两次采集之间至少间隔 refresh_interval（默认 1m，从前次完成起算），每源最多一个在途任务；重置早于冷却结束时保留需求，到间隔结束自动补发。用采集开始时间判断是否已覆盖重置点，避免慢采集跨越重置却返回旧数据时漏刷。已经尝试过的旧边界不会造成重试风暴，失败后的普通重试也遵守当前刷新模式。
+
+没有有效重置时间的窗口依靠普通刷新，不猜测未知周期。仅用量 GET 延长活跃期，诊断、健康、错误方法、未授权请求不延长；T3 Code 的自动用量 GET 同样计入请求。默认 max_stale 为 2h，以适应空闲间隔。所有时长必须为正，且 min <= active <= idle。
+
+上游 HTTP、子进程分别受 timeout 限制，退出时通过 context 取消。内存快照由锁保护，HTTP 处理不等待上游；未完成首次采集时可以返回等待状态。
 
 T3 Code HTTP 账号协议没有每账号 error 或 stale 字段，因此：
 
@@ -179,3 +170,7 @@ T3 Code HTTP 账号协议没有每账号 error 或 stale 字段，因此：
 - MiniMax interval 根据 start_time/end_time 识别时长：实测 general=5h、video=24h。24h 映射 T3 Code 的 other；缺少边界时保留 5h 默认口径。
 - 本机 agy 首次初始化曾超过 30s，因此本地真实配置 timeout 为 60s；示例和缺省值仍为 30s。
 - 真实 MiniMax 配置文件使用 SOPS，并通过变量引用指向 Key。在一次性准备步骤中解密、解析引用，再将最终值写入 config.json；服务运行期不增加 SOPS、env 依赖。
+
+## 磁盘缓存补充
+
+缓存记录以源 ID、type、API Key、endpoint、binary 的 SHA-256 摘要隔离，不落盘原始 Key/Token。label/provider 关联仍使用当前配置。缓存采用有版本 JSON、8 MiB 上限、0600 临时文件和原子替换；解析或写入失败使用内存状态并输出固定错误。恢复在途采集时等待保存的超时及当前最小间隔，正常取消按最小间隔重试；重置任务不得绕过此下限。恢复时间还须与保存时长及时间戳一致，防止损坏日期让采集长期停住。Run 串行写入，磁盘 I/O 不持有快照锁。单进程使用一个缓存，CLI 内部更换登录账号需清除对应缓存。

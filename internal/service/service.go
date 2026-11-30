@@ -4,6 +4,7 @@ package service
 import (
 	"context"
 	"errors"
+	"log"
 	"maps"
 	"quota-mux/internal/collect"
 	"quota-mux/internal/config"
@@ -24,20 +25,25 @@ type Status struct {
 	Experimental bool               `json:"experimental,omitempty"`
 }
 type entry struct {
-	source           config.Source
-	reading          quota.Reading
-	attempt, success time.Time
-	failure          string
+	source                    config.Source
+	reading                   quota.Reading
+	started, attempt, success time.Time
+	failure                   string
+	refreshing                bool
+	retryAt                   time.Time
 }
 type Service struct {
-	cfg       config.Config
-	collector quota.Collector
-	mu        sync.RWMutex
-	entries   []entry
+	cfg            config.Config
+	collector      quota.Collector
+	mu             sync.RWMutex
+	entries        []entry
+	trigger        chan struct{}
+	activeUntil    time.Time
+	lastCacheState []byte
 }
 
 func New(c config.Config, collector quota.Collector) *Service {
-	s := &Service{cfg: c, collector: collector}
+	s := &Service{cfg: c, collector: collector, trigger: make(chan struct{}, 1)}
 	for _, src := range c.Sources {
 		if src.Enabled {
 			s.entries = append(s.entries, entry{source: src})
@@ -46,47 +52,85 @@ func New(c config.Config, collector quota.Collector) *Service {
 	return s
 }
 
-// Run owns all workers and returns only when they have stopped. Call once.
+// Trigger extends the active polling period without waiting for collection.
+// HTTP reads coalesce; the scheduler still enforces per-source spacing.
+func (s *Service) Trigger() {
+	s.mu.Lock()
+	s.activeUntil = time.Now().UTC().Add(s.cfg.ActivityWindow)
+	s.mu.Unlock()
+	s.wake()
+}
+
+func (s *Service) wake() {
+	select {
+	case s.trigger <- struct{}{}:
+	default:
+	}
+}
+
+// Run owns the timer and all workers, and waits for them on cancellation.
+// Call once, after RestoreCache. Only due sources are probed on startup.
 func (s *Service) Run(ctx context.Context) {
 	var wg sync.WaitGroup
-	for i := range s.entries {
-		wg.Add(1)
-		go func() { defer wg.Done(); s.worker(ctx, i) }()
+	cacheFailed := false
+	persist := func() {
+		if err := s.saveCache(); err != nil {
+			if !cacheFailed {
+				log.Print("quota-mux: ", err)
+			}
+			cacheFailed = true
+		} else {
+			cacheFailed = false
+		}
 	}
-	wg.Wait()
+	defer func() { wg.Wait(); persist() }()
+	timer := time.NewTimer(time.Hour)
+	defer timer.Stop()
+	for ctx.Err() == nil {
+		ready, next := s.schedule(time.Now().UTC())
+		// Persist reservations before launching collectors, including crash
+		// recovery deadlines. Completion wakes persist the resulting readings.
+		persist()
+		for _, i := range ready {
+			wg.Add(1)
+			go func() { defer wg.Done(); s.worker(ctx, i) }()
+		}
+		timer.Stop()
+		var timerC <-chan time.Time
+		if !next.IsZero() {
+			timer.Reset(time.Until(next))
+			timerC = timer.C
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-s.trigger:
+		case <-timerC:
+		}
+	}
 }
 func (s *Service) worker(ctx context.Context, i int) {
 	src := s.entries[i].source
-	for ctx.Err() == nil {
-		s.mu.Lock()
-		s.entries[i].attempt = time.Now().UTC()
-		s.mu.Unlock()
-		probe, cancel := context.WithTimeout(ctx, s.cfg.Timeout)
-		r, err := s.collector.Collect(probe, src)
-		if probe.Err() != nil {
-			err = probe.Err()
-		}
-		cancel()
-		if ctx.Err() != nil {
-			return
-		}
-		s.record(i, time.Now().UTC(), r, err)
-		timer := time.NewTimer(s.cfg.RefreshInterval)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return
-		case <-timer.C:
-		}
+	probe, cancel := context.WithTimeout(ctx, s.cfg.Timeout)
+	defer cancel()
+	r, err := s.collector.Collect(probe, src)
+	if probe.Err() != nil {
+		err = probe.Err()
 	}
+	s.record(i, time.Now().UTC(), r, err)
+	s.wake()
 }
 func (s *Service) record(i int, now time.Time, r quota.Reading, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	e := &s.entries[i]
 	e.attempt = now
+	e.refreshing = false
 	if err != nil {
 		e.failure = errorCode(err)
+		if errors.Is(err, context.Canceled) {
+			e.retryAt = now.Add(s.cfg.RefreshInterval)
+		}
 		return
 	}
 	e.reading = quota.Reading{Windows: slices.Clone(r.Windows), Boosts: maps.Clone(r.Boosts)}

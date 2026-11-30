@@ -21,16 +21,21 @@ func TestAntigravityStructuredWindows(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
+	for i, label := range []string{"Gemini · 5h", "Gemini · Weekly", "Claude · 5h", "Claude · Weekly"} {
+		if len(r.Windows) <= i || r.Windows[i].Label != label {
+			t.Fatalf("window %d: want %s", i, label)
+		}
+	}
 	if len(r.Windows) != 4 {
 		t.Fatalf("windows: %v", r)
 	}
-	if r.Windows[0].ID != "gemini-weekly" || r.Windows[0].Kind != "weekly" || r.Windows[0].UsedPercent != 25 || r.Windows[0].ResetsAt != "2026-12-04T02:49:42Z" {
+	if r.Windows[1].ID != "gemini-weekly" || r.Windows[1].Kind != "weekly" || r.Windows[1].UsedPercent != 25 || r.Windows[1].ResetsAt != "2026-12-04T02:49:42Z" {
 		t.Fatal(r.Windows[0])
 	}
-	if math.Abs(r.Windows[1].UsedPercent-20) > 1e-9 || r.Windows[1].Kind != "session" {
+	if math.Abs(r.Windows[0].UsedPercent-20) > 1e-9 || r.Windows[0].Kind != "session" {
 		t.Fatal(r.Windows[1])
 	}
-	if r.Windows[3].UsedPercent != 0 || r.Windows[3].ResetsAt != "" {
+	if r.Windows[2].UsedPercent != 0 || r.Windows[2].ResetsAt != "" {
 		t.Fatal("epoch must be absent", r.Windows[3])
 	}
 }
@@ -54,8 +59,27 @@ func TestMiniMaxNormalizesBoostAndMilliseconds(t *testing.T) {
 	if r.Windows[0].UsedPercent != 25 || r.Windows[0].ResetsAt != "2026-11-30T01:00:00Z" {
 		t.Fatal(r.Windows[0])
 	}
-	if r.Windows[1].UsedPercent != 60 || r.Windows[1].ResetsAt != "2026-12-01T00:00:00Z" || r.Boosts["general-weekly"] != 2000 || r.Boosts["general-5h"] != 1000 {
+	if r.Windows[1].Label != "General · Weekly" || r.Windows[1].UsedPercent != 60 || r.Windows[1].ResetsAt != "2026-12-01T00:00:00Z" || r.Boosts["general-weekly"] != 2000 || r.Boosts["general-5h"] != 1000 {
 		t.Fatal(r)
+	}
+}
+
+func TestMiniMaxZeroCountdownDoesNotInventFutureResets(t *testing.T) {
+	b := []byte(`{"base_resp":{"status_code":0},"model_remains":[{"model_name":"general","current_interval_remaining_percent":75,"current_weekly_remaining_percent":40,"remains_time":0,"weekly_remains_time":0}]}`)
+	base := time.Date(2026, 11, 30, 0, 0, 0, 0, time.UTC)
+	for _, now := range []time.Time{base, base.Add(time.Minute)} {
+		r, err := parseMiniMax(b, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(r.Windows) != 2 || r.Windows[0].UsedPercent != 25 || r.Windows[1].UsedPercent != 60 {
+			t.Fatal("zero countdown must retain actual quota percentages")
+		}
+		for _, w := range r.Windows {
+			if w.ResetsAt != "" {
+				t.Fatal("zero countdown invented a fresh reset on every reading")
+			}
+		}
 	}
 }
 func TestMiniMaxRejectsInvalidData(t *testing.T) {
@@ -90,7 +114,7 @@ func TestMiniMaxDistinguishesDailyVideoWindow(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	if r.Windows[0].Kind != "other" || r.Windows[0].Label != "video · 24h" || r.Windows[0].ID != "video-24h" {
+	if r.Windows[0].Kind != "other" || r.Windows[0].Label != "Video · 24h" || r.Windows[0].ID != "video-24h" {
 		t.Fatal("daily video quota mislabeled as 5h", r)
 	}
 }

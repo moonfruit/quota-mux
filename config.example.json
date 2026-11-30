@@ -1,35 +1,22 @@
 {
   "listen": "127.0.0.1:8787",
-  "api_token": "",
-  "refresh_interval": "60s",
+  "refresh_interval": "1m",
+  "active_refresh_interval": "5m",
+  "idle_refresh_interval": "1h",
+  "activity_window": "1h",
   "timeout": "30s",
-  "max_stale": "15m",
+  "max_stale": "2h",
   "sources": [
     {
-      "id": "agy-local",
+      "id": "antigravity",
       "type": "antigravity",
       "label": "Antigravity",
-      "enabled": true,
-      "binary": "agy"
+      "enabled": true
     },
     {
-      "id": "minimax-personal",
+      "id": "claudeAgent_minimax",
       "type": "minimax",
       "label": "MiniMax 个人",
-      "enabled": false,
-      "api_key": ""
-    },
-    {
-      "id": "minimax-team",
-      "type": "minimax",
-      "label": "MiniMax 团队",
-      "enabled": false,
-      "api_key": ""
-    },
-    {
-      "id": "glm-personal",
-      "type": "glm",
-      "label": "GLM（实验性）",
       "enabled": false,
       "api_key": ""
     }

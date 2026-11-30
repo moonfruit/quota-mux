@@ -28,6 +28,9 @@ func (s *Service) Handler() http.Handler {
 			if !getOnly(w, r) {
 				return
 			}
+			if path == "/v1/usage" {
+				s.Trigger()
+			}
 			response, statuses := s.Snapshot(time.Now())
 			if path == "/v1/usage" {
 				writeJSON(w, response)

@@ -1,6 +1,10 @@
 package collect
 
-import "quota-mux/internal/quota"
+import (
+	"cmp"
+	"quota-mux/internal/quota"
+	"slices"
+)
 
 func parseAntigravity(b []byte) (quota.Reading, error) {
 	var v struct {
@@ -52,5 +56,19 @@ func parseAntigravity(b []byte) (quota.Reading, error) {
 			r.Windows = append(r.Windows, quota.Window{ID: b.ID, Kind: kind, Label: g.Name + " · " + b.Name, UsedPercent: (1 - *b.Remaining) * 100, ResetsAt: reset})
 		}
 	}
+	ids := []string{"gemini-5h", "gemini-weekly", "3p-5h", "3p-weekly"}
+	labels := []string{"Gemini · 5h", "Gemini · Weekly", "Claude · 5h", "Claude · Weekly"}
+	for i := range r.Windows {
+		if rank := slices.Index(ids, r.Windows[i].ID); rank >= 0 {
+			r.Windows[i].Label = labels[rank]
+		}
+	}
+	rank := func(id string) int {
+		if i := slices.Index(ids, id); i >= 0 {
+			return i
+		}
+		return len(ids)
+	}
+	slices.SortStableFunc(r.Windows, func(a, b quota.Window) int { return cmp.Compare(rank(a.ID), rank(b.ID)) })
 	return validate(r)
 }

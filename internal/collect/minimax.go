@@ -5,6 +5,7 @@ import (
 	"math"
 	"quota-mux/internal/quota"
 	"time"
+	"unicode"
 )
 
 func parseMiniMax(b []byte, now time.Time) (quota.Reading, error) {
@@ -37,6 +38,8 @@ func parseMiniMax(b []byte, now time.Time) (quota.Reading, error) {
 			return quota.Reading{}, ErrInvalidData
 		}
 		seen[m.Name] = true
+		labelName := []rune(m.Name)
+		labelName[0] = unicode.ToUpper(labelName[0])
 		interval, kind := "5h", "session"
 		if m.Start != nil && m.End != nil {
 			if *m.Start < 0 || *m.End <= *m.Start || (*m.End-*m.Start)%60000 != 0 {
@@ -76,10 +79,19 @@ func parseMiniMax(b []byte, now time.Time) (quota.Reading, error) {
 				if *w.remains < 0 || *w.remains > math.MaxInt64/int64(time.Millisecond) {
 					return quota.Reading{}, ErrInvalidData
 				}
-				reset = now.Add(time.Duration(*w.remains) * time.Millisecond).UTC().Format(time.RFC3339Nano)
+				// Zero does not identify a future boundary. Converting it to
+				// "now" would invent a new reset on every poll and keep an idle
+				// source permanently refreshing at the minimum interval.
+				if *w.remains > 0 {
+					reset = now.Add(time.Duration(*w.remains) * time.Millisecond).UTC().Format(time.RFC3339Nano)
+				}
 			}
 			id := m.Name + "-" + w.id
-			r.Windows = append(r.Windows, quota.Window{ID: id, Kind: w.kind, Label: m.Name + " · " + w.id, UsedPercent: 100 - *w.pct, ResetsAt: reset})
+			periodLabel := w.id
+			if periodLabel == "weekly" {
+				periodLabel = "Weekly"
+			}
+			r.Windows = append(r.Windows, quota.Window{ID: id, Kind: w.kind, Label: string(labelName) + " · " + periodLabel, UsedPercent: 100 - *w.pct, ResetsAt: reset})
 			r.Boosts[id] = boost
 		}
 	}

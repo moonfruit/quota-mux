@@ -10,6 +10,8 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -17,13 +19,19 @@ import (
 
 const MaxConfigBytes = 1 << 20
 
+var providerIDPattern = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9_-]{0,63}$`)
+
 type Config struct {
-	Listen          string
-	APIToken        string
-	RefreshInterval time.Duration
-	Timeout         time.Duration
-	MaxStale        time.Duration
-	Sources         []Source
+	Listen                string
+	APIToken              string
+	RefreshInterval       time.Duration
+	ActiveRefreshInterval time.Duration
+	IdleRefreshInterval   time.Duration
+	ActivityWindow        time.Duration
+	Timeout               time.Duration
+	MaxStale              time.Duration
+	CacheFile             string
+	Sources               []Source
 }
 
 type Source struct {
@@ -47,7 +55,26 @@ func Load(path string) (Config, error) {
 	if err != nil {
 		return Config{}, errors.New("cannot read configuration file")
 	}
-	return Parse(b)
+	c, err := Parse(b)
+	if err != nil || c.CacheFile == "" {
+		return c, err
+	}
+	configPath, err := filepath.Abs(path)
+	if err != nil {
+		return Config{}, errors.New("cannot resolve configuration path")
+	}
+	if !filepath.IsAbs(c.CacheFile) {
+		c.CacheFile = filepath.Join(filepath.Dir(configPath), c.CacheFile)
+	}
+	if filepath.Clean(c.CacheFile) == configPath {
+		return Config{}, errors.New("cache_file must not overwrite the configuration file")
+	}
+	if info, e := os.Stat(c.CacheFile); e == nil {
+		if original, e := f.Stat(); e == nil && os.SameFile(info, original) {
+			return Config{}, errors.New("cache_file must not overwrite the configuration file")
+		}
+	}
+	return c, nil
 }
 
 func Parse(b []byte) (Config, error) {
@@ -59,18 +86,39 @@ func Parse(b []byte) (Config, error) {
 		return bad("configuration must be a JSON object with lowercase keys, without duplicate keys or null values")
 	}
 	var raw struct {
-		Listen          string            `json:"listen"`
-		APIToken        string            `json:"api_token"`
-		RefreshInterval string            `json:"refresh_interval"`
-		Timeout         string            `json:"timeout"`
-		MaxStale        string            `json:"max_stale"`
-		Sources         []json.RawMessage `json:"sources"`
+		Listen                string            `json:"listen"`
+		APIToken              string            `json:"api_token"`
+		RefreshInterval       string            `json:"refresh_interval"`
+		ActiveRefreshInterval string            `json:"active_refresh_interval"`
+		IdleRefreshInterval   string            `json:"idle_refresh_interval"`
+		ActivityWindow        string            `json:"activity_window"`
+		Timeout               string            `json:"timeout"`
+		MaxStale              string            `json:"max_stale"`
+		CacheFile             *string           `json:"cache_file"`
+		Sources               []json.RawMessage `json:"sources"`
 	}
-	raw.Listen, raw.RefreshInterval, raw.Timeout, raw.MaxStale = "127.0.0.1:8787", "60s", "30s", "15m"
+	raw.Listen, raw.RefreshInterval, raw.Timeout, raw.MaxStale = "127.0.0.1:8787", "1m", "30s", "2h"
+	raw.ActiveRefreshInterval, raw.IdleRefreshInterval, raw.ActivityWindow = "5m", "1h", "1h"
 	if err := strictDecode(b, &raw); err != nil {
 		return bad("invalid configuration fields or types")
 	}
 	c := Config{Listen: raw.Listen, APIToken: raw.APIToken, Sources: make([]Source, 0, len(raw.Sources))}
+	if raw.CacheFile != nil {
+		c.CacheFile = *raw.CacheFile
+	} else {
+		cacheHome := os.Getenv("XDG_CACHE_HOME")
+		if !filepath.IsAbs(cacheHome) {
+			homeDir, err := os.UserHomeDir()
+			if err != nil || !filepath.IsAbs(homeDir) {
+				return bad("cannot resolve default cache directory; set cache_file or XDG_CACHE_HOME")
+			}
+			cacheHome = filepath.Join(homeDir, ".cache")
+		}
+		c.CacheFile = filepath.Join(cacheHome, "quota-mux", "cache.json")
+	}
+	if c.CacheFile != "" && !validText(c.CacheFile) {
+		return bad("invalid cache_file")
+	}
 	host, port, err := net.SplitHostPort(c.Listen)
 	if err != nil {
 		return bad("listen must be an IP address and port")
@@ -91,12 +139,18 @@ func Parse(b []byte) (Config, error) {
 		dst         *time.Duration
 	}{
 		{"refresh_interval", raw.RefreshInterval, &c.RefreshInterval}, {"timeout", raw.Timeout, &c.Timeout}, {"max_stale", raw.MaxStale, &c.MaxStale},
+		{"active_refresh_interval", raw.ActiveRefreshInterval, &c.ActiveRefreshInterval},
+		{"idle_refresh_interval", raw.IdleRefreshInterval, &c.IdleRefreshInterval},
+		{"activity_window", raw.ActivityWindow, &c.ActivityWindow},
 	} {
 		d, err := time.ParseDuration(item.value)
 		if err != nil || d <= 0 {
 			return bad(item.name + " must be a positive duration")
 		}
 		*item.dst = d
+	}
+	if c.ActiveRefreshInterval < c.RefreshInterval || c.IdleRefreshInterval < c.ActiveRefreshInterval {
+		return bad("refresh intervals must satisfy refresh_interval <= active_refresh_interval <= idle_refresh_interval")
 	}
 	seen := map[string]bool{}
 	for i, b := range raw.Sources {
@@ -105,6 +159,15 @@ func Parse(b []byte) (Config, error) {
 		if err := strictDecode(b, &s); err != nil {
 			return fail("invalid fields or types")
 		}
+		// Omission inherits the account ID; an explicit empty string keeps
+		// an account standalone, without a T3 provider association.
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(b, &fields); err != nil {
+			return fail("invalid fields or types")
+		}
+		if _, explicit := fields["provider_instance_id"]; !explicit {
+			s.ProviderInstanceID = s.ID
+		}
 		if !validText(s.ID) || seen[s.ID] {
 			return fail("id must be nonblank and unique")
 		}
@@ -112,7 +175,7 @@ func Parse(b []byte) (Config, error) {
 		if s.Label == "" {
 			s.Label = s.ID
 		}
-		if !validText(s.Label) || (s.ProviderInstanceID != "" && !validText(s.ProviderInstanceID)) {
+		if !validText(s.Label) || (s.ProviderInstanceID != "" && !providerIDPattern.MatchString(s.ProviderInstanceID)) {
 			return fail("invalid label or provider_instance_id")
 		}
 		switch s.Type {
@@ -120,10 +183,7 @@ func Parse(b []byte) (Config, error) {
 			if s.APIKey != "" || s.Endpoint != "" {
 				return fail("antigravity uses local CLI login, not api_key or endpoint")
 			}
-			if s.Binary == "" {
-				s.Binary = "agy"
-			}
-			if !validText(s.Binary) {
+			if s.Binary != "" && !validText(s.Binary) {
 				return fail("invalid binary")
 			}
 		case "minimax", "glm":

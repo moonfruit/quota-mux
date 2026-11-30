@@ -4,3 +4,5 @@
 /bin/
 /coverage.out
 /.superpowers/
+/.quota-mux-cache.json
+/.quota-mux-cache-*

@@ -103,18 +103,19 @@ func (b *boundedOutput) Write(p []byte) (int, error) {
 	return b.buffer.Write(p)
 }
 func runCommand(ctx context.Context, binary string) ([]byte, error) {
+	binary, err := findAgy(binary, agyCandidates())
+	if err != nil {
+		return nil, err
+	}
 	child, cancel := context.WithCancel(ctx)
 	defer cancel()
-	if binary == "" {
-		binary = "agy"
-	}
 	cmd := exec.CommandContext(child, binary, "-p", "/usage", "--output-format", "json")
 	configureProcess(cmd)
 	out := &boundedOutput{cancel: cancel}
 	cmd.Stdout = out
 	cmd.Stderr = io.Discard
 	cmd.WaitDelay = 250 * time.Millisecond
-	err := cmd.Run()
+	err = cmd.Run()
 	if out.overflow {
 		return nil, ErrTooLarge
 	}

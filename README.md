@@ -1,6 +1,6 @@
 # quota-mux
 
-用 Go 聚合模型订阅额度，直接供 T3 Code 的 **HTTP 用量源**读取。后台分别采集各账号，API 只读内存快照，不会因为 `agy` 或上游网络慢而阻塞。
+用 Go 聚合模型订阅额度，直接供 T3 Code 的 **HTTP 用量源**读取。空闲时缓慢刷新，有用量请求时进入一段时间的活跃刷新，并在额度重置后尽早采集。API 立即返回内存快照，不会因为 `agy` 或上游网络慢而阻塞。
 
 - **Antigravity**：执行 `agy -p '/usage' --output-format json`，读取当前本机登录账号的所有模型组和额度窗口。
 - **MiniMax**：使用每个订阅源自己的 Token/Coding Plan Key，支持多个账号。
@@ -34,11 +34,19 @@ chmod 600 config.json
 | 字段 | 默认值 | 说明 |
 | --- | --- | --- |
 | `listen` | `127.0.0.1:8787` | 必须是 IP:端口；IPv6 使用 `[::1]:8787` |
-| `api_token` | 空字符串 | 保护用量及诊断接口；T3 Code 中填相同的管理 Key |
-| `refresh_interval` | `60s` | 每个源完成采集后，等待多久再采集 |
+| `api_token` | 空字符串 | 本地监听可省略；设置后用于保护用量及诊断接口 |
+| `refresh_interval` | `1m` | 每源两次采集之间的硬性最小间隔，从上次采集完成时起算 |
+| `active_refresh_interval` | `5m` | 活跃期间的刷新间隔，从上次采集完成时起算 |
+| `idle_refresh_interval` | `1h` | 空闲期间的刷新间隔，从上次采集完成时起算 |
+| `activity_window` | `1h` | 每次有效用量请求之后持续活跃的时长 |
 | `timeout` | `30s` | 单次采集超时；agy 登录初始化较慢时可设 `60s` |
-| `max_stale` | `15m` | 上游失败后，历史成功结果最长保留时间 |
+| `max_stale` | `2h` | 成功结果的最大缓存年龄；应长于空闲间隔，避免正常慢刷新期间显示过期 |
+| `cache_file` | `$XDG_CACHE_HOME/quota-mux/cache.json`，回退到 `~/.cache/quota-mux/cache.json` | 磁盘缓存文件；显式配置优先，相对路径基于配置文件目录，空字符串关闭 |
 | `sources` | `[]` | 订阅源，按配置顺序展示 |
+
+省略 `cache_file` 时遵循 [XDG Base Directory 规范](https://specifications.freedesktop.org/basedir/latest/)：使用绝对路径的 `XDG_CACHE_HOME`，未设置、为空或是相对路径时使用 `~/.cache`，再追加 `quota-mux/cache.json`。macOS 也使用这套规则。这里读取的环境变量仅用于缓存目录，不用于凭据。
+
+例如配置 `"cache_file": "state/usage.json"` 可将缓存保存到配置文件旁的 `state/usage.json`；也可以填写绝对文件路径。`"cache_file": ""` 关闭磁盘缓存。配置值不展开 `~` 或环境变量。
 
 源字段：
 
@@ -49,22 +57,24 @@ chmod 600 config.json
 | `label` | 显示名称，默认使用 id |
 | `enabled` | 默认 true；未配置凭据的示例来源默认 false |
 | `api_key` | MiniMax / GLM 启用时必填，每个账号独立 |
-| `endpoint` | MiniMax / GLM 可选完整 URL；要求 HTTPS，本机测试允许 HTTP loopback |
-| `binary` | Antigravity 可执行文件路径，默认 `agy`，不通过 shell 执行 |
-| `provider_instance_id` | 可选，填写 T3 Code 已有的 provider instance ID；不填则独立展示 |
+| `endpoint` | 可省略；MiniMax 默认 `https://www.minimaxi.com/v1/token_plan/remains`，GLM 默认 `https://bigmodel.cn/api/monitor/usage/quota/limit`。覆盖值要求 HTTPS，本机测试允许 HTTP loopback |
+| `binary` | 可省略；先从 PATH 查找 agy，找不到再尝试常见路径；不通过 shell 执行 |
+| `provider_instance_id` | 可选，省略时默认使用 `id`；显式值覆盖默认，显式空字符串表示不关联 provider |
 
 支持多个 MiniMax / GLM 条目，例如 `minimax-personal`、`minimax-team`。账号状态和缓存按源隔离。Antigravity 使用本机 agy 的登录状态，多份相同 binary 配置并不代表多个登录账号，初期不做账号切换。
 
 `api_token` 为空时只允许监听字面量 loopback IP。跨机器使用必须设置 token，远程访问时在服务前配置 HTTPS；本服务自身不提供 TLS。配置中的 Key 只发往指定来源，不跟随上游 HTTP 重定向。
 
-解析会拒绝未知字段、重复 JSON 键、null、重复源 ID、非法时长与缺少凭据。真实配置已在 `.gitignore` 中忽略；不要将它加入版本控制。
+省略 `binary` 时，查找顺序为 PATH → `/opt/homebrew/bin/agy` → `/usr/local/bin/agy` → `/usr/bin/agy` → `~/.local/bin/agy` → `~/bin/agy`，跳过不存在或不可执行的文件。显式配置 `binary` 时只使用指定值，失败不会偷偷换成另一份程序。
+
+解析会拒绝未知字段、重复 JSON 键、null、重复源 ID、非法时长与缺少凭据。刷新间隔须满足 `refresh_interval <= active_refresh_interval <= idle_refresh_interval`。真实配置已在 `.gitignore` 中忽略；不要将它加入版本控制。
 
 ## 接入 T3 Code
 
 在 T3 Code 的用量源设置中添加 **HTTP** 来源：
 
 - URL：`http://127.0.0.1:8787/v1/usage`
-- 管理 Key / Token：填写本工具配置的 `api_token`；未配置时留空
+- 管理 Key / Token：本地默认配置留空；如果设置了 `api_token`，填入相同值
 
 对应 T3 Code 服务端配置结构如下，仅作为字段说明，不应覆盖整个现有设置文件：
 
@@ -75,7 +85,7 @@ chmod 600 config.json
       "kind": "http",
       "label": "Quota Mux",
       "url": "http://127.0.0.1:8787/v1/usage",
-      "managementKey": "与 config.json 的 api_token 一致",
+      "managementKey": "",
       "enabled": true
     }
   }
@@ -84,26 +94,52 @@ chmod 600 config.json
 
 URL 由 **T3 Code 服务端**请求；如果 T3 Code 在另一台机器，127.0.0.1 指向那台机器，需要改为 quota-mux 实际地址。
 
+### 关联 agent provider
+
+每个订阅源省略 `provider_instance_id` 时，quota-mux 使用该源的 `id` 作为响应中的 `providerInstanceId`；显式填写则优先使用指定值。T3 Code 将它与线程所用 provider 的**实例 ID 精确匹配**，从匹配账号中取得额度窗口。关联 ID 必须符合 T3 协议：以英文字母开头，仅含英文字母、数字、下划线或连字符，最多 64 个字符。
+
+本机实例 ID 是 `antigravity` 和 `claudeAgent_minimax`，本地配置与示例已使用这两个 `id`，无需重复配置 `provider_instance_id`；其他机器需要使用各自的实例 ID。已通过本机 T3 Code 能力接口确认新 ID 热加载可用，匹配逻辑已检查安装包客户端源码；尚未通过实际 UI 验证。
+
+显式填写 `"provider_instance_id": ""` 时，额度只在独立 HTTP 用量源中展示。多个账号可保留各自唯一的源 `id`，并显式关联同一个 provider；T3 Code 会取得所有匹配账号的窗口，不会按本次模型请求所用 Key 自动选择账号。要区分不同账号，应分别配置 provider 实例并填写对应 ID。
+
 ### API
 
 - `GET /healthz`：进程存活检查，不鉴权；不代表所有来源成功。
-- `GET /v1/usage`：T3 Code v1 原生额度响应。
-- `GET /v1/status`：采集状态、最近尝试/成功时间、脱敏错误分类和 MiniMax 加成。
+- `GET /v1/usage`：延长活跃期、唤醒调度器，并立即返回 T3 Code v1 原生额度快照。
+- `GET /v1/status`：只读采集状态、最近尝试/成功时间、脱敏错误分类和 MiniMax 加成，不触发刷新。
 
 配置 token 时，后两个接口要求 `Authorization: Bearer <api_token>`。
+
+服务启动时先恢复磁盘缓存及调度时间，仅没有可用记录或已经到期的来源会采集；不会因重启重新计算缓存年龄或强制刷新。没有缓存且首次采集尚未完成时，API 可能返回“等待采集”。之后按以下规则自动调度：
+
+- 没有用量请求时，每小时刷新一次。
+- 每次通过鉴权的 `GET /v1/usage` 将活跃期延长到该请求之后 60 分钟。活跃期间每 5 分钟刷新；如果已有数据距上次采集完成超过 5 分钟，请求会立即触发异步刷新。停止收到请求满 60 分钟后恢复空闲间隔。
+- 每个账号的所有窗口都参与重置调度，包括 5h、24h、weekly 等。已知的 `resetsAt` 到达后留出 1 秒余量，再尽早刷新该账号。重置时仍在最小间隔内，则保留需求，到冷却结束后自动补发，无需新的 HTTP 请求。相近窗口可以合并成一次采集。
+- 每个来源最多同时采集一次，任何原因触发的采集都必须距上次完成至少 1 分钟，包括失败之后。慢采集跨越重置点但仍返回旧周期数据时，会安排补刷。已尝试过的旧重置时间不会反复触发；失败后按当前活跃/空闲间隔重试。
+
+重置调度依据上游报告的时间，不凭窗口名称猜测周期。未提供未来重置时间的窗口（例如 agy 尚未使用的 1970 时间、MiniMax 的零倒计时）依靠普通刷新发现新周期；不会将零倒计时反复转换成新的重置点。`/healthz`、`/v1/status`、鉴权失败或非 GET 请求不会延长活跃期。**T3 Code 的后台轮询也算用量请求**：只要它持续请求此端点，就会保持活跃刷新；quota-mux 无法仅凭 GET 判断用户是否正在操作界面。
+
+这些间隔均可配置；默认缓存期限同步调整为 2 小时以配合空闲刷新。用量读取始终返回当前快照，异步采集结果在下一次读取中体现。
+
+磁盘缓存保存窗口、最近尝试和成功时间、失败分类、活跃期以及未完成采集的截止时间；成功、失败和启动采集的状态均持久化。临时文件以 0600 创建，写完后原子替换；磁盘 I/O 不持有 HTTP 快照锁。异常退出留下的在途采集，会等待记录的超时及最小间隔后重试。正常退出中取消的采集，也会保留最小间隔。
+
+缓存不保存 API Key、API Token 或完整订阅源配置，以来源 ID、类型、Key、endpoint、binary 的摘要区分账号。修改这些字段会使对应记录失效；修改 label 或 provider 关联不会丢失已有用量。文件缺失、损坏或无法读取时回退到采集，写入失败时继续使用内存缓存并输出脱敏警告。缓存过期仍遵守原有 `max_stale` 展示规则及刷新调度。
+
+默认缓存保存在用户缓存目录，不写入项目目录。每个配置应由一个 quota-mux 进程使用，多个配置请指定各自的缓存路径。旧版配置目录中的 `.quota-mux-cache.json` 不会自动迁移；需要继续使用时显式配置该路径。Antigravity 在相同 CLI 路径下切换登录账号无法仅凭配置识别，此时应先停止服务并删除对应磁盘缓存，再启动采集。
 
 ```json
 {
   "version": 1,
   "accounts": [
     {
-      "id": "minimax-personal",
+      "id": "claudeAgent_minimax",
       "label": "MiniMax 个人",
+      "providerInstanceId": "claudeAgent_minimax",
       "windows": [
         {
           "id": "general-5h",
           "kind": "session",
-          "label": "general · 5h",
+          "label": "General · 5h",
           "usedPercent": 25,
           "resetsAt": "2026-12-01T08:00:00Z"
         }
@@ -126,7 +162,7 @@ T3 Code HTTP 协议没有单账号错误字段，因此通过标签标记状态�
 
 ## 额度口径
 
-- **Antigravity**：`(1 - remaining_fraction) × 100`，读取结构化 `command.data.groups[].buckets[]`。weekly 为周窗口，5h 为 session；1970-01-01 的重置时间不输出。
+- **Antigravity**：`(1 - remaining_fraction) × 100`，读取结构化 `command.data.groups[].buckets[]`。已知窗口按 `Gemini · 5h`、`Gemini · Weekly`、`Claude · 5h`、`Claude · Weekly` 展示，额外未知窗口保留在后面；原窗口 ID 不变。weekly 为周窗口，5h 为 session；1970-01-01 的重置时间不输出。
 - **MiniMax**：`100 - current_*_remaining_percent`，即当前总额度的已用比例。加成 `*_boost_permille` 保留在诊断接口，例如 1500 表示基础额度的 1.5 倍；不能把按基础额度算出的 150% 直接发给 T3 Code（其范围为 0–100）。废弃的 *_count 字段不参与计算。优先根据 start_time / end_time 识别窗口长度，当前实测 general 为 5h、video 为 24h，24h 使用 kind=other；缺少窗口边界时按旧接口的 5h 口径。剩余毫秒换算为采集时刻的绝对重置时间。
 - **GLM**：`(usage - remaining) / usage × 100`，unit=3 为小时窗口、unit=6 为周窗口；不使用 percentage 字段。其余窗口暂不支持，数据无效时返回采集失败。
 
