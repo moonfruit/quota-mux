@@ -177,3 +177,7 @@ go build -o bin/quota-mux ./cmd/quota-mux
 ```
 
 测试无需真实 Key，不访问外部 API；会启动本机临时 HTTP 服务及测试用子进程。真实采集与 T3 Code 协议验证范围见 [docs/validation.md](docs/validation.md)。
+
+## License
+
+[MIT](LICENSE)
