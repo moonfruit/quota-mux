@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,13 +10,13 @@ import (
 
 func TestInvalidConfigIsReportedWithoutContent(t *testing.T) {
 	var out bytes.Buffer
-	if err := run(context.Background(), []string{"-config", "/nonexistent/quota-mux.json"}, &out); err == nil {
+	if err := run(t.Context(), []string{"-config", "/nonexistent/quota-mux.json"}, &out); err == nil {
 		t.Fatal("missing configuration accepted")
 	}
 }
 func TestHelp(t *testing.T) {
 	var out bytes.Buffer
-	if err := run(context.Background(), []string{"-help"}, &out); err != nil {
+	if err := run(t.Context(), []string{"-help"}, &out); err != nil {
 		t.Fatal(err)
 	}
 	if out.Len() == 0 {
@@ -33,7 +32,7 @@ func TestConfigFlagForms(t *testing.T) {
 	for _, args := range [][]string{{"--config", path}, {"--config=" + path}, {"-c", path}, {"-c=" + path}, {"-config", path}, {"-config=" + path}} {
 		t.Run(strings.Join(args, " "), func(t *testing.T) {
 			var out bytes.Buffer
-			err := run(context.Background(), args, &out)
+			err := run(t.Context(), args, &out)
 			if err == nil || err.Error() != "invalid configuration fields or types" {
 				t.Fatalf("config flag not applied: %v", err)
 			}
@@ -47,7 +46,7 @@ func TestConfigFlagForms(t *testing.T) {
 func TestCobraHelpAndArgumentErrors(t *testing.T) {
 	for _, arg := range []string{"--help", "-h", "-help"} {
 		var out bytes.Buffer
-		if err := run(context.Background(), []string{arg}, &out); err != nil {
+		if err := run(t.Context(), []string{arg}, &out); err != nil {
 			t.Fatal(err)
 		}
 		if !strings.Contains(out.String(), "--config") || !strings.Contains(out.String(), "-c,") {
@@ -56,7 +55,7 @@ func TestCobraHelpAndArgumentErrors(t *testing.T) {
 	}
 	for _, args := range [][]string{{"--unknown"}, {"-c"}, {"--config"}, {"unexpected"}, {"--", "-help"}} {
 		var out bytes.Buffer
-		if err := run(context.Background(), args, &out); err == nil {
+		if err := run(t.Context(), args, &out); err == nil {
 			t.Fatalf("invalid arguments accepted: %v", args)
 		}
 	}

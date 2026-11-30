@@ -1,7 +1,6 @@
 package service
 
 import (
-	"context"
 	"net/http"
 	"net/http/httptest"
 	"quota-mux/internal/collect"
@@ -12,17 +11,17 @@ import (
 )
 
 func TestMiniMaxZeroCountdownDoesNotForceMinimumInterval(t *testing.T) {
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	upstream := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte(`{"base_resp":{"status_code":0},"model_remains":[{"model_name":"general","current_interval_remaining_percent":75,"current_weekly_remaining_percent":40,"remains_time":0,"weekly_remains_time":0}]}`))
 	}))
-	defer upstream.Close()
+	upstream.Start()
 	c := schedulingConfig()
 	c.Sources = c.Sources[:1]
 	c.Sources[0].Endpoint = upstream.URL
 	s := New(c, collect.New())
 	for range 2 {
 		s.entries[0].started = time.Now().UTC()
-		r, err := s.collector.Collect(context.Background(), c.Sources[0])
+		r, err := s.collector.Collect(t.Context(), c.Sources[0])
 		if err != nil {
 			t.Fatal(err)
 		}

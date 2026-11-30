@@ -2,7 +2,8 @@ package service
 
 import (
 	"context"
-	"encoding/json"
+	jsonv1 "encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"os"
 	"path/filepath"
@@ -214,7 +215,7 @@ func TestCacheRejectsCorruptRetryDeadlines(t *testing.T) {
 			t.Fatal(err)
 		}
 		var disk cacheFile
-		if err := json.Unmarshal(b, &disk); err != nil {
+		if err := json.Unmarshal(b, &disk, jsonv1.FormatDurationAsNano(true)); err != nil {
 			t.Fatal(err)
 		}
 		far := time.Date(2999, 1, 1, 0, 0, 0, 0, time.UTC)
@@ -223,7 +224,7 @@ func TestCacheRejectsCorruptRetryDeadlines(t *testing.T) {
 		} else {
 			disk.Entries[0].RetryAt = far
 		}
-		b, err = json.Marshal(disk)
+		b, err = json.Marshal(disk, json.Deterministic(true), jsonv1.FormatDurationAsNano(true))
 		if err != nil {
 			t.Fatal(err)
 		}

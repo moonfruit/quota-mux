@@ -3,7 +3,8 @@ package config
 
 import (
 	"bytes"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -94,8 +95,8 @@ func Parse(b []byte) (Config, error) {
 		ActivityWindow        string            `json:"activity_window"`
 		Timeout               string            `json:"timeout"`
 		MaxStale              string            `json:"max_stale"`
-		CacheFile             *string           `json:"cache_file"`
-		Sources               []json.RawMessage `json:"sources"`
+		CacheFile             *string          `json:"cache_file"`
+		Sources               []jsontext.Value `json:"sources"`
 	}
 	raw.Listen, raw.RefreshInterval, raw.Timeout, raw.MaxStale = "127.0.0.1:8787", "1m", "30s", "2h"
 	raw.ActiveRefreshInterval, raw.IdleRefreshInterval, raw.ActivityWindow = "5m", "1h", "1h"
@@ -161,7 +162,7 @@ func Parse(b []byte) (Config, error) {
 		}
 		// Omission inherits the account ID; an explicit empty string keeps
 		// an account standalone, without a T3 provider association.
-		var fields map[string]json.RawMessage
+		var fields map[string]jsontext.Value
 		if err := json.Unmarshal(b, &fields); err != nil {
 			return fail("invalid fields or types")
 		}
@@ -227,68 +228,43 @@ func validSecret(s string) bool {
 	return true
 }
 func strictDecode(b []byte, v any) error {
-	d := json.NewDecoder(bytes.NewReader(b))
-	d.DisallowUnknownFields()
-	return d.Decode(v)
+	return json.Unmarshal(b, v, json.RejectUnknownMembers(true))
 }
 
-// Walk tokens first so encoding/json cannot silently accept duplicate keys or null.
+// Walk tokens first so null values, non-lowercase keys, non-object roots, and
+// excessive nesting are rejected. jsontext.Decoder natively rejects duplicate
+// object names and invalid UTF-8.
 func checkJSON(b []byte) error {
-	d := json.NewDecoder(bytes.NewReader(b))
-	d.UseNumber()
-	if len(bytes.TrimSpace(b)) == 0 || bytes.TrimSpace(b)[0] != '{' {
+	d := jsontext.NewDecoder(bytes.NewReader(b))
+	if d.PeekKind() != '{' {
 		return errors.New("object required")
 	}
-	var value func(int) error
-	value = func(depth int) error {
-		if depth > 64 {
-			return errors.New("too deep")
+	for {
+		tok, err := d.ReadToken()
+		if err == io.EOF {
+			return nil
 		}
-		tok, err := d.Token()
 		if err != nil {
 			return err
 		}
-		if tok == nil {
-			return errors.New("null")
+		if d.StackDepth() > 64 {
+			return errors.New("too deep")
 		}
-		delim, ok := tok.(json.Delim)
-		if !ok {
+		switch tok.Kind() {
+		case 'n':
+			return errors.New("null")
+		case '"':
+			if kind, length := d.StackIndex(d.StackDepth()); kind == '{' && length%2 == 1 {
+				if key := tok.String(); key != strings.ToLower(key) {
+					return errors.New("non-lowercase key")
+				}
+			}
+		}
+		if d.StackDepth() == 0 {
+			if _, err := d.ReadToken(); err != io.EOF {
+				return errors.New("trailing input")
+			}
 			return nil
 		}
-		switch delim {
-		case '{':
-			seen := map[string]bool{}
-			for d.More() {
-				k, e := d.Token()
-				if e != nil {
-					return e
-				}
-				key, ok := k.(string)
-				if !ok || key != strings.ToLower(key) || seen[key] {
-					return errors.New("duplicate key")
-				}
-				seen[key] = true
-				if e = value(depth + 1); e != nil {
-					return e
-				}
-			}
-		case '[':
-			for d.More() {
-				if e := value(depth + 1); e != nil {
-					return e
-				}
-			}
-		default:
-			return errors.New("invalid delimiter")
-		}
-		_, err = d.Token()
-		return err
 	}
-	if err := value(0); err != nil {
-		return err
-	}
-	if _, err := d.Token(); err != io.EOF {
-		return errors.New("trailing input")
-	}
-	return nil
 }

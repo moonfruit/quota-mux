@@ -91,3 +91,9 @@ Antigravity 四个已知窗口使用 Gemini · 5h、Gemini · Weekly、Claude ·
 默认路径改为 $XDG_CACHE_HOME/quota-mux/cache.json；XDG_CACHE_HOME 未设置、为空或是相对路径时回退到 ~/.cache/quota-mux/cache.json，macOS 同样适用。显式 cache_file 优先；相对路径基于配置文件目录；空字符串关闭。旧项目目录缓存不自动迁移。
 
 路径测试先确认旧实现不满足新默认值，再验证 XDG 绝对路径、空值及相对路径回退、配置绝对/相对路径覆盖、关闭缓存和配置文件防覆盖。go test -race -count=1 ./...、go vet ./...、go build 均退出 0（darwin/arm64）。最终二进制使用临时 XDG_CACHE_HOME 连续启动两次：缓存位于指定目录，配置文件旁没有生成缓存；响应及采集时间一致，测试 agy 和本机 mock MiniMax 各仅调用一次，缓存权限 0600 且不含测试 Key。临时进程均已停止，没有访问真实上游或修改用户缓存目录。
+
+## 升级至 Go 1.27 并迁移新语法与标准库 API
+
+`go.mod` 与构建要求升级为 Go 1.27（`go 1.27.0`），移除二进制中 Go 1.24 兼容模式的 `DefaultGODEBUG` 降级项。代码迁移至 Go 1.25–1.27 支持的语法与标准库 API：配置解析、采集解码、HTTP 响应与磁盘缓存迁移至 `encoding/json/v2` 与 `encoding/json/jsontext`（缓存通过 `encoding/json.FormatDurationAsNano(true)` 与 `json.Deterministic(true)` 保持磁盘格式与状态比对兼容，`Status.Experimental` 及缓存时长字段改用 `omitzero`）；并发等待改用 `sync.WaitGroup.Go`；指针构造改用 `new(expr)`；测试迁移至 `httptest.NewTestServer` 与 `t.Context()`，并补充 `/v1/status` 对 `experimental` 字段 `omitzero` 行为的断言。
+
+`go fix -diff ./...` 无额外建议，`go vet ./...`、`go test -race -count=1 ./...` 与 `go build` 均通过（go1.27.4，darwin/arm64）。

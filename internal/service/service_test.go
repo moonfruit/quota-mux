@@ -2,7 +2,7 @@ package service
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -85,6 +85,20 @@ func TestHTTPContractAuthAndMethods(t *testing.T) {
 		if strings.Contains(w.Body.String(), "secret") {
 			t.Fatal("credential leaked")
 		}
+		if tc.path == "/v1/status" && w.Code == 200 {
+			var body struct {
+				Sources []map[string]any `json:"sources"`
+			}
+			if e := json.Unmarshal(w.Body.Bytes(), &body); e != nil {
+				t.Fatal(e)
+			}
+			if _, present := body.Sources[0]["experimental"]; present {
+				t.Fatal("non-experimental source included experimental field")
+			}
+			if body.Sources[1]["experimental"] != true {
+				t.Fatal("glm source missing experimental flag")
+			}
+		}
 		if tc.path == "/v1/usage" && w.Code == 200 {
 			var body map[string]any
 			if e := json.Unmarshal(w.Body.Bytes(), &body); e != nil {
@@ -148,7 +162,7 @@ func TestHTTPResponseLimitAndEmptyAccounts(t *testing.T) {
 
 func startTestService(t *testing.T, s *Service) context.CancelFunc {
 	t.Helper()
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan struct{})
 	go func() { s.Run(ctx); close(done) }()
 	t.Cleanup(func() {
@@ -246,13 +260,11 @@ func TestUsageRequestsActivatePollingAndCoalesce(t *testing.T) {
 	awaitState(t, s, 0, "ok")
 	var wg sync.WaitGroup
 	for range 30 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			if request(t, s, "/v1/usage", "").Code != 200 {
 				t.Error("local request rejected")
 			}
-		}()
+		})
 	}
 	wg.Wait()
 	// No further HTTP reads: active polling must sustain itself.

@@ -10,7 +10,7 @@
 
 ## 构建与启动
 
-需要 Go 1.24 或更新版本；命令行使用 Cobra。Antigravity 另外需要安装 `agy` 并完成登录。
+需要 Go 1.27 或更新版本；命令行使用 Cobra。Antigravity 另外需要安装 `agy` 并完成登录。
 
 ```bash
 go build -o bin/quota-mux ./cmd/quota-mux

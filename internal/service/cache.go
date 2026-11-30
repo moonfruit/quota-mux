@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
+	jsonv1 "encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"io"
 	"os"
@@ -33,9 +35,9 @@ type cacheEntry struct {
 	Attempt       time.Time          `json:"attempt"`
 	Success       time.Time          `json:"success"`
 	RetryAt       time.Time          `json:"retry_at"`
-	RetryDelay    time.Duration      `json:"retry_delay,omitempty"`
+	RetryDelay    time.Duration      `json:"retry_delay,omitzero"`
 	InflightUntil time.Time          `json:"inflight_until"`
-	ProbeTimeout  time.Duration      `json:"probe_timeout,omitempty"`
+	ProbeTimeout  time.Duration      `json:"probe_timeout,omitzero"`
 	Failure       string             `json:"failure,omitempty"`
 	Windows       []quota.Window     `json:"windows"`
 	Boosts        map[string]float64 `json:"boosts,omitempty"`
@@ -44,7 +46,7 @@ type cacheEntry struct {
 // Presentation is deliberately excluded: editing labels/provider bindings must
 // not discard a valid reading. Credentials participate only in the digest.
 func sourceIdentity(src config.Source) string {
-	b, _ := json.Marshal([]string{src.ID, src.Type, src.APIKey, src.Endpoint, src.Binary})
+	b, _ := json.Marshal([]string{src.ID, src.Type, src.APIKey, src.Endpoint, src.Binary}, jsontext.EscapeForHTML(true))
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
 }
@@ -68,9 +70,7 @@ func (s *Service) RestoreCache() error {
 		return errCacheRead
 	}
 	var disk cacheFile
-	decoder := json.NewDecoder(bytes.NewReader(b))
-	decoder.DisallowUnknownFields()
-	if decoder.Decode(&disk) != nil || decoder.Decode(new(any)) != io.EOF || disk.Version != 1 || disk.SavedAt.IsZero() || disk.SavedAt.After(time.Now().UTC().Add(5*time.Second)) {
+	if json.Unmarshal(b, &disk, json.RejectUnknownMembers(true), jsonv1.FormatDurationAsNano(true)) != nil || disk.Version != 1 || disk.SavedAt.IsZero() || disk.SavedAt.After(time.Now().UTC().Add(5*time.Second)) {
 		return errCacheRead
 	}
 	records := map[string]cacheEntry{}
@@ -185,7 +185,7 @@ func (s *Service) saveCache() error {
 	}
 	s.mu.RUnlock()
 	// Exclude the write timestamp when deciding whether any state changed.
-	state, err := json.Marshal(disk)
+	state, err := json.Marshal(disk, json.Deterministic(true), jsonv1.FormatDurationAsNano(true))
 	if err != nil {
 		return errCacheWrite
 	}
@@ -193,7 +193,7 @@ func (s *Service) saveCache() error {
 		return nil
 	}
 	disk.SavedAt = time.Now().UTC()
-	b, err := json.Marshal(disk)
+	b, err := json.Marshal(disk, json.Deterministic(true), jsonv1.FormatDurationAsNano(true))
 	if err != nil || len(b) > maxCacheBytes {
 		return errCacheWrite
 	}

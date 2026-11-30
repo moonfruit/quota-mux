@@ -3,7 +3,7 @@ package service
 import (
 	"crypto/sha256"
 	"crypto/subtle"
-	"encoding/json"
+	"encoding/json/v2"
 	"net/http"
 	"time"
 )
@@ -61,7 +61,7 @@ func getOnly(w http.ResponseWriter, r *http.Request) bool {
 }
 func writeJSON(w http.ResponseWriter, v any) {
 	w.Header().Set("Cache-Control", "no-store")
-	b, err := json.Marshal(v)
+	b, err := json.Marshal(v, json.Deterministic(true))
 	if err != nil || len(b) > maxResponseBytes {
 		http.Error(w, "quota response unavailable", http.StatusServiceUnavailable)
 		return

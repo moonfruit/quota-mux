@@ -15,7 +15,7 @@ import (
 )
 
 func TestHTTPAccountsUseOwnKey(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != "GET" || r.Header.Get("Accept") != "application/json" {
 			t.Error("wrong request")
 		}
@@ -30,14 +30,12 @@ func TestHTTPAccountsUseOwnKey(t *testing.T) {
 		}
 		fmt.Fprintf(w, `{"base_resp":{"status_code":0},"model_remains":[{"model_name":"general","current_interval_remaining_percent":%d}]}`, pct)
 	}))
-	defer srv.Close()
+	srv.Start()
 	c := New()
 	var wg sync.WaitGroup
 	for key, want := range map[string]float64{"account-a": 25, "account-b": 75} {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			r, e := c.Collect(context.Background(), config.Source{Type: "minimax", APIKey: key, Endpoint: srv.URL})
+		wg.Go(func() {
+			r, e := c.Collect(t.Context(), config.Source{Type: "minimax", APIKey: key, Endpoint: srv.URL})
 			if e != nil {
 				t.Error(e)
 				return
@@ -45,14 +43,14 @@ func TestHTTPAccountsUseOwnKey(t *testing.T) {
 			if r.Windows[0].UsedPercent != want {
 				t.Error("account mixed up")
 			}
-		}()
+		})
 	}
 	wg.Wait()
 }
 func TestHTTPFailuresBoundedAndSanitized(t *testing.T) {
 	for _, mode := range []string{"unauthorized", "redirect", "large", "invalid", "slow"} {
 		t.Run(mode, func(t *testing.T) {
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			srv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch mode {
 				case "unauthorized":
 					http.Error(w, "secret-key", 401)
@@ -66,8 +64,8 @@ func TestHTTPFailuresBoundedAndSanitized(t *testing.T) {
 					<-r.Context().Done()
 				}
 			}))
-			defer srv.Close()
-			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			srv.Start()
+			ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
 			defer cancel()
 			_, e := New().Collect(ctx, config.Source{Type: "minimax", Endpoint: srv.URL, APIKey: "secret-key"})
 			if e == nil || strings.Contains(e.Error(), "secret-key") {
@@ -85,13 +83,13 @@ func TestCommandFixedArgumentsAndErrors(t *testing.T) {
 		}
 	}
 	write("[[ $# == 4 && $1 == '-p' && $2 == '/usage' && $3 == '--output-format' && $4 == 'json' ]] || exit 9\ncat <<'JSON'\n" + string(fixture(t, "antigravity")) + "\nJSON\n")
-	r, e := New().Collect(context.Background(), config.Source{Type: "antigravity", Binary: path})
+	r, e := New().Collect(t.Context(), config.Source{Type: "antigravity", Binary: path})
 	if e != nil || len(r.Windows) != 4 {
 		t.Fatalf("%v %v", r, e)
 	}
 	for _, body := range []string{"echo secret-key >&2; exit 1", "while true; do printf 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; done", "exec sleep 10"} {
 		write(body)
-		ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+		ctx, cancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
 		_, e := New().Collect(ctx, config.Source{Type: "antigravity", Binary: path})
 		cancel()
 		if e == nil || strings.Contains(e.Error(), "secret-key") {
@@ -105,7 +103,7 @@ func TestCommandOutputLimitCannotBeBypassedByReaderFrom(t *testing.T) {
 	if e := os.WriteFile(path, []byte("#!/usr/bin/env bash\nhead -c 4194305 /dev/zero\n"), 0700); e != nil {
 		t.Fatal(e)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
 	_, e := runCommand(ctx, path)
 	if e != ErrTooLarge {
@@ -118,7 +116,7 @@ func TestCommandAcceptsExactOutputLimit(t *testing.T) {
 	if e := os.WriteFile(path, []byte("#!/usr/bin/env bash\nhead -c 4194304 /dev/zero\n"), 0700); e != nil {
 		t.Fatal(e)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
 	b, e := runCommand(ctx, path)
 	if e != nil || len(b) != 4194304 {

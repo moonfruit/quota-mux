@@ -18,11 +18,11 @@ type Status struct {
 	ID           string             `json:"id"`
 	Type         string             `json:"type"`
 	State        string             `json:"state"`
-	LastAttempt  *time.Time         `json:"last_attempt,omitempty"`
-	LastSuccess  *time.Time         `json:"last_success,omitempty"`
+	LastAttempt  *time.Time         `json:"last_attempt,omitzero"`
+	LastSuccess  *time.Time         `json:"last_success,omitzero"`
 	Error        string             `json:"error,omitempty"`
 	Boosts       map[string]float64 `json:"boost_permille,omitempty"`
-	Experimental bool               `json:"experimental,omitempty"`
+	Experimental bool               `json:"experimental,omitzero"`
 }
 type entry struct {
 	source                    config.Source
@@ -92,8 +92,7 @@ func (s *Service) Run(ctx context.Context) {
 		// recovery deadlines. Completion wakes persist the resulting readings.
 		persist()
 		for _, i := range ready {
-			wg.Add(1)
-			go func() { defer wg.Done(); s.worker(ctx, i) }()
+			wg.Go(func() { s.worker(ctx, i) })
 		}
 		timer.Stop()
 		var timerC <-chan time.Time
@@ -166,12 +165,10 @@ func (s *Service) Snapshot(now time.Time) (quota.Response, []Status) {
 		a := quota.Account{ID: e.source.ID, Label: e.source.Label, ProviderInstanceID: e.source.ProviderInstanceID, Windows: []quota.Window{}}
 		status := Status{ID: e.source.ID, Type: e.source.Type, State: "pending", Error: e.failure, Experimental: e.source.Type == "glm"}
 		if !e.attempt.IsZero() {
-			v := e.attempt
-			status.LastAttempt = &v
+			status.LastAttempt = new(e.attempt)
 		}
 		if !e.success.IsZero() {
-			v := e.success
-			status.LastSuccess = &v
+			status.LastSuccess = new(e.success)
 		}
 		switch {
 		case e.success.IsZero():
