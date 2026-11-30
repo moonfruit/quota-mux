@@ -1,0 +1,1 @@
+{"success":true,"data":{"level":"Pro","limits":[{"type":"TOKENS_LIMIT","unit":3,"number":5,"usage":1000,"currentValue":250,"remaining":750,"percentage":99,"nextResetTime":1796029200000},{"type":"TOKENS_LIMIT","unit":6,"number":1,"usage":2000,"remaining":1000,"nextResetTime":1796112000000},{"type":"TIME_LIMIT","unit":5,"number":1,"usage":100,"remaining":90}]}}

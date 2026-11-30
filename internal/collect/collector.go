@@ -1,0 +1,173 @@
+// Package collect adapts upstream quota responses to T3 Code windows.
+package collect
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"math"
+	"net/http"
+	"os/exec"
+	"quota-mux/internal/config"
+	"quota-mux/internal/quota"
+	"strings"
+	"time"
+)
+
+const maxOutput = 4 << 20
+
+var (
+	ErrInvalidData = errors.New("invalid upstream quota data")
+	ErrBusiness    = errors.New("upstream rejected quota request")
+	ErrHTTP        = errors.New("upstream HTTP request failed")
+	ErrCommand     = errors.New("agy command failed")
+	ErrTooLarge    = errors.New("upstream response exceeds 4 MiB")
+)
+
+type Collector struct{ client *http.Client }
+
+func New() *Collector {
+	// The service's per-probe context owns the configurable timeout.
+	return &Collector{client: &http.Client{CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}}
+}
+func (c *Collector) Collect(ctx context.Context, s config.Source) (quota.Reading, error) {
+	var r quota.Reading
+	var err error
+	if s.Type == "antigravity" {
+		var b []byte
+		b, err = runCommand(ctx, s.Binary)
+		if err == nil {
+			r, err = parseAntigravity(b)
+		}
+	} else if s.Type == "minimax" || s.Type == "glm" {
+		var b []byte
+		b, err = c.get(ctx, s)
+		if err == nil {
+			if s.Type == "minimax" {
+				r, err = parseMiniMax(b, time.Now().UTC())
+			} else {
+				r, err = parseGLM(b)
+			}
+		}
+	} else {
+		err = ErrInvalidData
+	}
+	return r, err
+}
+func (c *Collector) get(ctx context.Context, s config.Source) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.Endpoint, nil)
+	if err != nil {
+		return nil, ErrHTTP
+	}
+	req.Header.Set("Authorization", "Bearer "+s.APIKey)
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.client.Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, ErrHTTP
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, ErrHTTP
+	}
+	b, err := io.ReadAll(io.LimitReader(resp.Body, maxOutput+1))
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, ErrHTTP
+	}
+	if len(b) > maxOutput {
+		return nil, ErrTooLarge
+	}
+	return b, nil
+}
+
+type boundedOutput struct {
+	buffer   bytes.Buffer
+	overflow bool
+	cancel   context.CancelFunc
+}
+
+func (b *boundedOutput) Write(p []byte) (int, error) {
+	if len(p) > maxOutput-b.buffer.Len() {
+		b.overflow = true
+		b.cancel()
+		return 0, ErrTooLarge
+	}
+	return b.buffer.Write(p)
+}
+func runCommand(ctx context.Context, binary string) ([]byte, error) {
+	child, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if binary == "" {
+		binary = "agy"
+	}
+	cmd := exec.CommandContext(child, binary, "-p", "/usage", "--output-format", "json")
+	configureProcess(cmd)
+	out := &boundedOutput{cancel: cancel}
+	cmd.Stdout = out
+	cmd.Stderr = io.Discard
+	cmd.WaitDelay = 250 * time.Millisecond
+	err := cmd.Run()
+	if out.overflow {
+		return nil, ErrTooLarge
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if err != nil {
+		return nil, ErrCommand
+	}
+	return out.buffer.Bytes(), nil
+}
+func decode(b []byte, v any) error {
+	if json.Unmarshal(b, v) != nil {
+		return ErrInvalidData
+	}
+	return nil
+}
+func validText(s string) bool {
+	return strings.TrimSpace(s) == s && s != "" && !strings.ContainsAny(s, "\r\n\x00")
+}
+func percent(v float64) bool { return !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0 && v <= 100 }
+func validate(r quota.Reading) (quota.Reading, error) {
+	if len(r.Windows) == 0 {
+		return quota.Reading{}, ErrInvalidData
+	}
+	seen := map[string]bool{}
+	for _, w := range r.Windows {
+		if !validText(w.ID) || !validText(w.Label) || seen[w.ID] || !percent(w.UsedPercent) {
+			return quota.Reading{}, ErrInvalidData
+		}
+		seen[w.ID] = true
+	}
+	return r, nil
+}
+func resetString(s string) (string, error) {
+	if s == "" {
+		return "", nil
+	}
+	t, err := time.Parse(time.RFC3339Nano, s)
+	if err != nil {
+		return "", ErrInvalidData
+	}
+	if t.Unix() <= 0 {
+		return "", nil
+	}
+	return t.UTC().Format(time.RFC3339Nano), nil
+}
+func resetMillis(ms *int64) (string, error) {
+	if ms == nil || *ms == 0 {
+		return "", nil
+	}
+	if *ms < 0 || *ms > 253402300799999 {
+		return "", ErrInvalidData
+	}
+	return time.UnixMilli(*ms).UTC().Format(time.RFC3339Nano), nil
+}

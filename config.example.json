@@ -1,0 +1,37 @@
+{
+  "listen": "127.0.0.1:8787",
+  "api_token": "",
+  "refresh_interval": "60s",
+  "timeout": "30s",
+  "max_stale": "15m",
+  "sources": [
+    {
+      "id": "agy-local",
+      "type": "antigravity",
+      "label": "Antigravity",
+      "enabled": true,
+      "binary": "agy"
+    },
+    {
+      "id": "minimax-personal",
+      "type": "minimax",
+      "label": "MiniMax 个人",
+      "enabled": false,
+      "api_key": ""
+    },
+    {
+      "id": "minimax-team",
+      "type": "minimax",
+      "label": "MiniMax 团队",
+      "enabled": false,
+      "api_key": ""
+    },
+    {
+      "id": "glm-personal",
+      "type": "glm",
+      "label": "GLM（实验性）",
+      "enabled": false,
+      "api_key": ""
+    }
+  ]
+}

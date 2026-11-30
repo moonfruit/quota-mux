@@ -1,0 +1,6 @@
+/config.json
+/config.*.local.json
+/quota-mux
+/bin/
+/coverage.out
+/.superpowers/
