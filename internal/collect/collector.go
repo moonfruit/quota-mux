@@ -109,7 +109,7 @@ func runCommand(ctx context.Context, binary string) ([]byte, error) {
 	}
 	child, cancel := context.WithCancel(ctx)
 	defer cancel()
-	cmd := exec.CommandContext(child, binary, "-p", "/usage", "--output-format", "json")
+	cmd := exec.CommandContext(child, binary, "usage", "--json")
 	configureProcess(cmd)
 	out := &boundedOutput{cancel: cancel}
 	cmd.Stdout = out

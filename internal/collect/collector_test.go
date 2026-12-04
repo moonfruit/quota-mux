@@ -82,7 +82,7 @@ func TestCommandFixedArgumentsAndErrors(t *testing.T) {
 			t.Fatal(e)
 		}
 	}
-	write("[[ $# == 4 && $1 == '-p' && $2 == '/usage' && $3 == '--output-format' && $4 == 'json' ]] || exit 9\ncat <<'JSON'\n" + string(fixture(t, "antigravity")) + "\nJSON\n")
+	write("[[ $# == 2 && $1 == 'usage' && $2 == '--json' ]] || exit 9\ncat <<'JSON'\n" + string(fixture(t, "antigravity")) + "\nJSON\n")
 	r, e := New().Collect(t.Context(), config.Source{Type: "antigravity", Binary: path})
 	if e != nil || len(r.Windows) != 4 {
 		t.Fatalf("%v %v", r, e)

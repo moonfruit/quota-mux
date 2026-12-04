@@ -2,7 +2,7 @@
 
 用 Go 聚合模型订阅额度，直接供 T3 Code 的 **HTTP 用量源**读取。空闲时缓慢刷新，有用量请求时进入一段时间的活跃刷新，并在额度重置后尽早采集。API 立即返回内存快照，不会因为 `agy` 或上游网络慢而阻塞。
 
-- **Antigravity**：执行 `agy -p '/usage' --output-format json`，读取当前本机登录账号的所有模型组和额度窗口。
+- **Antigravity**：执行 `agy usage --json`，读取当前本机登录账号的所有模型组和额度窗口。
 - **MiniMax**：使用每个订阅源自己的 Token/Coding Plan Key，支持多个账号。
 - **GLM**：实验性适配 `bigmodel.cn`，支持多账号配置；没有真实 Key 验证，仅通过离线测试。
 
@@ -10,7 +10,7 @@
 
 ## 构建与启动
 
-需要 Go 1.27 或更新版本；命令行使用 Cobra。Antigravity 另外需要安装 `agy` 并完成登录。
+需要 Go 1.27 或更新版本；命令行使用 Cobra。Antigravity 另外需要安装 1.5.22 或更新版本的 `agy` 并完成登录。
 
 ```bash
 go build -o bin/quota-mux ./cmd/quota-mux
