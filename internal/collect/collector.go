@@ -26,16 +26,25 @@ var (
 	ErrTooLarge    = errors.New("upstream response exceeds 4 MiB")
 )
 
-type Collector struct{ client *http.Client }
+type Collector struct {
+	client       *http.Client
+	agyTransport *http.Transport
+}
 
 func New() *Collector {
 	// The service's per-probe context owns the configurable timeout.
-	return &Collector{client: &http.Client{CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}}
+	return &Collector{
+		client:       &http.Client{CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }},
+		agyTransport: &http.Transport{Proxy: anonymousProxyFromEnvironment},
+	}
 }
 func (c *Collector) Collect(ctx context.Context, s config.Source) (quota.Reading, error) {
 	var r quota.Reading
 	var err error
 	if s.Type == "antigravity" {
+		if err := c.checkAgyService(ctx); err != nil {
+			return quota.Reading{}, err
+		}
 		var b []byte
 		b, err = runCommand(ctx, s.Binary)
 		if err == nil {

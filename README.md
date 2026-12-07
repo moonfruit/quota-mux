@@ -2,7 +2,7 @@
 
 用 Go 聚合模型订阅额度，直接供 T3 Code 的 **HTTP 用量源**读取。空闲时缓慢刷新，有用量请求时进入一段时间的活跃刷新，并在额度重置后尽早采集。API 立即返回内存快照，不会因为 `agy` 或上游网络慢而阻塞。
 
-- **Antigravity**：执行 `agy usage --json`，读取当前本机登录账号的所有模型组和额度窗口。
+- **Antigravity**：采集前先与 agy 的服务地址 `daily-cloudcode-pa.googleapis.com:443` 建立 TLS 连接并校验证书，最多等待 3 秒。预检使用匿名连接，握手后立即关闭，不向服务发送 HTTP 请求。它遵循 `HTTPS_PROXY` 和 `NO_PROXY`，并移除代理 URL 中的用户名和密码；需要认证的代理可能导致预检失败。通过后由官方 `agy usage --json` 查询额度，失败时跳过本次采集并沿用缓存规则。
 - **MiniMax**：使用每个订阅源自己的 Token/Coding Plan Key，支持多个账号。
 - **GLM**：实验性适配 `bigmodel.cn`，支持多账号配置；没有真实 Key 验证，仅通过离线测试。
 

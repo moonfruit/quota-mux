@@ -2,10 +2,13 @@ package collect
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"quota-mux/internal/config"
 	"strings"
@@ -74,6 +77,73 @@ func TestHTTPFailuresBoundedAndSanitized(t *testing.T) {
 		})
 	}
 }
+
+func TestProbeStripsProxyCredentials(t *testing.T) {
+	// Go caches proxy settings on first use. Check in a fresh process.
+	if os.Getenv("AGY_TEST_PROXY") != "1" {
+		t.Setenv("AGY_TEST_PROXY", "1")
+		t.Setenv("HTTPS_PROXY", "http://test:secret@localhost:8123")
+		t.Setenv("NO_PROXY", "example.org")
+		cmd := exec.Command(os.Args[0], "-test.run=^TestProbeStripsProxyCredentials$")
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%v: %s", err, output)
+		}
+		return
+	}
+	req, err := http.NewRequest(http.MethodGet, "https://daily-cloudcode-pa.googleapis.com", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy, err := New().agyTransport.Proxy(req)
+	if err != nil || proxy == nil || proxy.User != nil || proxy.Host != "localhost:8123" {
+		t.Fatal("expected anonymous proxy")
+	}
+}
+
+func agyCollector(t *testing.T) *Collector {
+	t.Helper()
+	c := New()
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("reachability probe sent an application request")
+	}))
+	t.Cleanup(srv.Close)
+	c.agyTransport.TLSClientConfig = srv.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+	c.agyTransport.TLSClientConfig.ServerName = "example.com"
+	c.agyTransport.Proxy = nil
+	c.agyTransport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+		if address != "daily-cloudcode-pa.googleapis.com:443" {
+			t.Errorf("unexpected probe target %s", address)
+		}
+		if _, ok := ctx.Deadline(); !ok {
+			t.Error("missing probe deadline")
+		}
+		return (&net.Dialer{}).DialContext(ctx, network, srv.Listener.Addr().String())
+	}
+	return c
+}
+
+func TestUnreachableServiceSkipsAgy(t *testing.T) {
+	c := New()
+	c.agyTransport.Proxy = nil
+	c.agyTransport.DialContext = func(context.Context, string, string) (net.Conn, error) {
+		return nil, errors.New("network unreachable")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "agy")
+	marker := filepath.Join(dir, "invoked")
+	t.Setenv("AGY_TEST_MARKER", marker)
+	if err := os.WriteFile(path, []byte("#!/usr/bin/env bash\ntouch \"$AGY_TEST_MARKER\"\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	_, err := c.Collect(t.Context(), config.Source{Type: "antigravity", Binary: path})
+	if !errors.Is(err, ErrHTTP) {
+		t.Fatalf("got %v, want ErrHTTP", err)
+	}
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("agy ran while its service was unreachable")
+	}
+}
+
 func TestCommandFixedArgumentsAndErrors(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "agy")
 	write := func(body string) {
@@ -83,14 +153,14 @@ func TestCommandFixedArgumentsAndErrors(t *testing.T) {
 		}
 	}
 	write("[[ $# == 2 && $1 == 'usage' && $2 == '--json' ]] || exit 9\ncat <<'JSON'\n" + string(fixture(t, "antigravity")) + "\nJSON\n")
-	r, e := New().Collect(t.Context(), config.Source{Type: "antigravity", Binary: path})
+	r, e := agyCollector(t).Collect(t.Context(), config.Source{Type: "antigravity", Binary: path})
 	if e != nil || len(r.Windows) != 4 {
 		t.Fatalf("%v %v", r, e)
 	}
 	for _, body := range []string{"echo secret-key >&2; exit 1", "while true; do printf 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; done", "exec sleep 10"} {
 		write(body)
 		ctx, cancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
-		_, e := New().Collect(ctx, config.Source{Type: "antigravity", Binary: path})
+		_, e := agyCollector(t).Collect(ctx, config.Source{Type: "antigravity", Binary: path})
 		cancel()
 		if e == nil || strings.Contains(e.Error(), "secret-key") {
 			t.Fatalf("unsafe/missing error: %v", e)

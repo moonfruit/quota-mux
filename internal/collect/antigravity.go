@@ -2,9 +2,39 @@ package collect
 
 import (
 	"cmp"
+	"context"
+	"net/http"
+	"net/url"
 	"quota-mux/internal/quota"
 	"slices"
+	"time"
 )
+
+func anonymousProxyFromEnvironment(req *http.Request) (*url.URL, error) {
+	proxy, err := http.ProxyFromEnvironment(req)
+	if err != nil || proxy == nil || proxy.User == nil {
+		return proxy, err
+	}
+	// ProxyFromEnvironment caches its result. Leave it intact for other clients.
+	anonymous := *proxy
+	anonymous.User = nil
+	return &anonymous, nil
+}
+
+// Establish TLS to the backend used by agy, then close without issuing an HTTP request.
+func (c *Collector) checkAgyService(ctx context.Context) error {
+	probe, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	conn, err := c.agyTransport.NewClientConn(probe, "https", "daily-cloudcode-pa.googleapis.com:443")
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return ErrHTTP
+	}
+	conn.Close()
+	return nil
+}
 
 func parseAntigravity(b []byte) (quota.Reading, error) {
 	var v struct {
