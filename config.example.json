@@ -16,7 +16,7 @@
     {
       "id": "claudeAgent_minimax",
       "type": "minimax",
-      "label": "MiniMax 个人",
+      "label": "个人",
       "enabled": false,
       "api_key": ""
     }

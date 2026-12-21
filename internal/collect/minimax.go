@@ -87,11 +87,20 @@ func parseMiniMax(b []byte, now time.Time) (quota.Reading, error) {
 				}
 			}
 			id := m.Name + "-" + w.id
-			periodLabel := w.id
-			if periodLabel == "weekly" {
-				periodLabel = "Weekly"
+			var label string
+			switch id {
+			case "general-5h":
+				label = "Session"
+			case "general-weekly":
+				label = "Weekly"
+			default:
+				period := w.id
+				if period == "weekly" {
+					period = "Weekly"
+				}
+				label = string(labelName) + " · " + period
 			}
-			r.Windows = append(r.Windows, quota.Window{ID: id, Kind: w.kind, Label: string(labelName) + " · " + periodLabel, UsedPercent: 100 - *w.pct, ResetsAt: reset})
+			r.Windows = append(r.Windows, quota.Window{ID: id, Kind: w.kind, Label: label, UsedPercent: 100 - *w.pct, ResetsAt: reset})
 			r.Boosts[id] = boost
 		}
 	}

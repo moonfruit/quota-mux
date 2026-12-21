@@ -59,8 +59,35 @@ func TestMiniMaxNormalizesBoostAndMilliseconds(t *testing.T) {
 	if r.Windows[0].UsedPercent != 25 || r.Windows[0].ResetsAt != "2026-11-30T01:00:00Z" {
 		t.Fatal(r.Windows[0])
 	}
-	if r.Windows[1].Label != "General · Weekly" || r.Windows[1].UsedPercent != 60 || r.Windows[1].ResetsAt != "2026-12-01T00:00:00Z" || r.Boosts["general-weekly"] != 2000 || r.Boosts["general-5h"] != 1000 {
+	if r.Windows[1].UsedPercent != 60 || r.Windows[1].ResetsAt != "2026-12-01T00:00:00Z" || r.Boosts["general-weekly"] != 2000 || r.Boosts["general-5h"] != 1000 {
 		t.Fatal(r)
+	}
+}
+
+func TestMiniMaxShortLabelsOnlyForGeneralSessionAndWeek(t *testing.T) {
+	b := []byte(`{"base_resp":{"status_code":0},"model_remains":[
+		{"model_name":"general","current_interval_remaining_percent":75,"current_weekly_remaining_percent":40},
+		{"model_name":"video","start_time":0,"end_time":86400000,"current_interval_remaining_percent":90,"current_weekly_remaining_percent":80},
+		{"model_name":"audio","current_interval_remaining_percent":100}
+	]}`)
+	r, err := parseMiniMax(b, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []struct{ id, kind, label string }{
+		{"general-5h", "session", "Session"},
+		{"general-weekly", "weekly", "Weekly"},
+		{"video-24h", "other", "Video · 24h"},
+		{"video-weekly", "weekly", "Video · Weekly"},
+		{"audio-5h", "session", "Audio · 5h"},
+	}
+	if len(r.Windows) != len(want) {
+		t.Fatal(r.Windows)
+	}
+	for i, w := range r.Windows {
+		if w.ID != want[i].id || w.Kind != want[i].kind || w.Label != want[i].label {
+			t.Errorf("window %d: got %q %q %q, want %v", i, w.ID, w.Kind, w.Label, want[i])
+		}
 	}
 }
 
