@@ -2,6 +2,8 @@ package service
 
 import (
 	"quota-mux/internal/config"
+	"quota-mux/internal/quota"
+	"slices"
 	"time"
 )
 
@@ -18,6 +20,9 @@ func (s *Service) schedule(now time.Time) (ready []int, next time.Time) {
 	}
 	for i := range s.entries {
 		e := &s.entries[i]
+		if expiry := e.expireReading(now, s.cfg.MaxStale); !expiry.IsZero() {
+			next = earlier(next, expiry)
+		}
 		if e.refreshing {
 			continue
 		}
@@ -25,12 +30,50 @@ func (s *Service) schedule(now time.Time) (ready []int, next time.Time) {
 		if !due.After(now) {
 			e.refreshing, e.started, e.attempt = true, now, now
 			e.retryAt = time.Time{}
+			if len(e.pendingResets) > 0 {
+				e.pendingResets = slices.Collect(e.unattemptedResets)
+			}
 			ready = append(ready, i)
 		} else {
 			next = earlier(next, due)
 		}
 	}
 	return ready, next
+}
+
+// Expiry wakes the scheduler even during an idle period or a slow probe.
+// The last success and pending resets are still needed for status and polling.
+func (e *entry) expireReading(now time.Time, maxStale time.Duration) time.Time {
+	if e.success.IsZero() || len(e.reading.Windows) == 0 {
+		return time.Time{}
+	}
+	// A reading exactly maxStale old is still valid.
+	expiry := e.success.Add(maxStale).Add(time.Nanosecond)
+	if now.Before(expiry) {
+		return expiry
+	}
+	e.pendingResets = slices.Collect(e.unattemptedResets)
+	e.reading = quota.Reading{}
+	return time.Time{}
+}
+
+// Compare to probe start, since a slow probe can return pre-reset data.
+// Persist the upstream times without adding the scheduler's grace period.
+func (e entry) unattemptedResets(yield func(time.Time) bool) {
+	for _, reset := range e.pendingResets {
+		if reset.Add(resetGrace).After(e.started) && !yield(reset) {
+			return
+		}
+	}
+	for _, window := range e.reading.Windows {
+		reset, err := time.Parse(time.RFC3339Nano, window.ResetsAt)
+		if err != nil {
+			continue
+		}
+		if reset.Add(resetGrace).After(e.started) && !yield(reset) {
+			return
+		}
+	}
 }
 
 func nextProbe(e entry, c config.Config, activeUntil, now time.Time) time.Time {
@@ -45,18 +88,8 @@ func nextProbe(e entry, c config.Config, activeUntil, now time.Time) time.Time {
 	if !e.retryAt.IsZero() {
 		due = e.retryAt
 	}
-	for _, window := range e.reading.Windows {
-		reset, err := time.Parse(time.RFC3339Nano, window.ResetsAt)
-		if err != nil {
-			continue
-		}
-		boundary := reset.Add(resetGrace)
-		// Compare to probe START, not completion: a slow probe can cross a
-		// reset while returning pre-reset data. Past boundaries already
-		// attempted after reset must not create a permanent retry loop.
-		if boundary.After(e.started) {
-			due = earlier(due, boundary)
-		}
+	for reset := range e.unattemptedResets {
+		due = earlier(due, reset.Add(resetGrace))
 	}
 	// Keep an overdue boundary pending until the first permitted instant,
 	// even when no further HTTP request arrives. Failures use this too.

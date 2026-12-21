@@ -12,8 +12,114 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
+
+func readCacheFile(t *testing.T, path string) cacheFile {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var disk cacheFile
+	if err := json.Unmarshal(b, &disk, jsonv1.FormatDurationAsNano(true)); err != nil {
+		t.Fatal(err)
+	}
+	return disk
+}
+
+func TestCacheExpiresWithoutRequestsOrProbes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := schedulingConfig()
+		c.Sources = c.Sources[:1]
+		c.CacheFile = filepath.Join(t.TempDir(), "cache.json")
+		base := time.Now().UTC()
+		s := New(c, collectorFunc(func(context.Context, config.Source) (quota.Reading, error) {
+			t.Error("cache cleanup triggered a probe")
+			return quota.Reading{}, context.Canceled
+		}))
+		s.entries[0].started = base
+		r := sample(25)
+		r.Windows[0].ResetsAt = base.Add(5 * time.Minute).Format(time.RFC3339Nano)
+		s.record(0, base, r, nil)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go s.Run(ctx)
+		time.Sleep(c.MaxStale)
+		synctest.Wait()
+		if saved := readCacheFile(t, c.CacheFile).Entries[0]; len(saved.Windows) != 1 || saved.Boosts["w"] != 2000 {
+			t.Fatal("valid reading removed at the max_stale boundary")
+		}
+		time.Sleep(time.Nanosecond)
+		synctest.Wait()
+		if saved := readCacheFile(t, c.CacheFile).Entries[0]; !saved.Expired || len(saved.Windows) != 0 || len(saved.Boosts) != 0 {
+			t.Fatal("expired reading still on disk")
+		}
+		if e := s.entries[0]; len(e.reading.Windows) != 0 || len(e.reading.Boosts) != 0 {
+			t.Fatal("expired reading still in memory")
+		}
+		// Increasing max_stale after cleanup cannot bring back the old reading.
+		c.MaxStale = time.Hour
+		restored := New(c, nil)
+		if err := restored.RestoreCache(); err != nil {
+			t.Fatal(err)
+		}
+		now := time.Now().UTC()
+		_, st := restored.Snapshot(now)
+		if st[0].Error != "cache_expired" || st[0].LastSuccess == nil || !st[0].LastSuccess.Equal(base) {
+			t.Fatal("lost expiry status or last success", st)
+		}
+		ready, next := restored.schedule(now)
+		if len(ready) != 0 || !next.Equal(base.Add(5*time.Minute+resetGrace)) {
+			t.Fatalf("cleanup changed reset schedule: ready=%v next=%v", ready, next)
+		}
+		restored.record(0, now, sample(50), nil)
+		resp, st := restored.Snapshot(now)
+		if st[0].State != "ok" || resp.Accounts[0].Windows[0].UsedPercent != 50 || len(restored.entries[0].pendingResets) != 0 {
+			t.Fatal("new reading did not replace expired state")
+		}
+	})
+}
+
+func TestCacheDropsUnrecognizedSourceBeforeValidatingItsPayload(t *testing.T) {
+	c := schedulingConfig()
+	c.CacheFile = filepath.Join(t.TempDir(), "cache.json")
+	s := New(c, nil)
+	now := time.Now().UTC()
+	for i := range s.entries {
+		s.entries[i].started = now
+		s.record(i, now, sample(25), nil)
+	}
+	if err := s.saveCache(); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(c.CacheFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A field the current version cannot decode must still fail for a live source.
+	id := sourceIdentity(c.Sources[0])
+	b = []byte(strings.Replace(string(b), id+`"`, id+`","unknown":true`, 1))
+	if err := os.WriteFile(c.CacheFile, b, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := New(c, nil).RestoreCache(); err == nil {
+		t.Fatal("accepted unknown field on a configured source")
+	}
+	c.Sources[0].Enabled = false
+	restored := New(c, nil)
+	if err := restored.RestoreCache(); err != nil {
+		t.Fatal(err)
+	}
+	if err := restored.saveCache(); err != nil {
+		t.Fatal(err)
+	}
+	entries := readCacheFile(t, c.CacheFile).Entries
+	if len(entries) != 1 || entries[0].Identity != sourceIdentity(c.Sources[1]) || !entries[0].Success.Equal(now) || len(entries[0].Windows) != 1 {
+		t.Fatal("expected only the configured account with its original reading")
+	}
+}
 
 func TestCacheRestartRestoresSnapshotsAndSchedule(t *testing.T) {
 	c := schedulingConfig()
@@ -111,12 +217,24 @@ func TestCacheRetainsFailedCooldownAndResetDeadline(t *testing.T) {
 	if due := nextProbe(r.entries[0], c, time.Time{}, base.Add(30*time.Second)); !due.Equal(base.Add(61 * time.Second)) {
 		t.Fatal("lost pending reset or cooldown", due)
 	}
+	// A final save after expiry must clear the reading even without another
+	// scheduler pass. The failed attempt still controls the retry cooldown.
+	r.cfg.MaxStale = 20 * time.Second
+	if err := r.saveCache(); err != nil {
+		t.Fatal(err)
+	}
+	saved := readCacheFile(t, c.CacheFile).Entries[0]
+	if !saved.Expired || len(saved.Windows) != 0 || len(saved.Boosts) != 0 || saved.Failure != "probe_failed" ||
+		!saved.Attempt.Equal(base.Add(time.Second)) || len(saved.PendingResets) != 1 {
+		t.Fatal("expired failed reading was retained or lost its scheduling state")
+	}
 }
 
 func TestCacheRecoversInterruptedProbeWithoutImmediateRetry(t *testing.T) {
 	c := schedulingConfig()
 	c.Timeout = 3 * time.Minute
 	c.CacheFile = filepath.Join(t.TempDir(), "cache.json")
+	c.Sources = c.Sources[:1]
 	s := New(c, nil)
 	base := time.Now().UTC()
 	s.schedule(base)
@@ -125,7 +243,14 @@ func TestCacheRecoversInterruptedProbeWithoutImmediateRetry(t *testing.T) {
 	r := sample(25)
 	r.Windows[0].ResetsAt = base.Add(10 * time.Second).Format(time.RFC3339Nano)
 	s.entries[0].reading = r
-	s.entries[0].success = base.Add(-time.Minute)
+	s.entries[0].success = base.Add(-c.MaxStale)
+	expiry := base.Add(time.Nanosecond)
+	if ready, next := s.schedule(base); len(ready) != 0 || !next.Equal(expiry) {
+		t.Fatal("inflight probe suppressed expiry")
+	}
+	if ready, _ := s.schedule(expiry); len(ready) != 0 || len(s.entries[0].reading.Windows) != 0 {
+		t.Fatal("expiry duplicated the inflight probe or kept the reading")
+	}
 	if err := s.saveCache(); err != nil {
 		t.Fatal(err)
 	}
@@ -133,8 +258,8 @@ func TestCacheRecoversInterruptedProbeWithoutImmediateRetry(t *testing.T) {
 	if err := restored.RestoreCache(); err != nil {
 		t.Fatal(err)
 	}
-	if restored.entries[0].refreshing {
-		t.Fatal("persisted inflight flag blocked source forever")
+	if restored.entries[0].refreshing || len(restored.entries[0].pendingResets) != 1 {
+		t.Fatal("unexpected inflight flag or lost pending reset")
 	}
 	due := nextProbe(restored.entries[0], c, time.Time{}, base)
 	if !due.Equal(base.Add(c.Timeout + c.RefreshInterval)) {
@@ -158,6 +283,8 @@ func TestCacheMissingCorruptAndExpired(t *testing.T) {
 		}
 	}
 	s = New(c, nil)
+	// The reading was valid when written, but has expired by restart.
+	s.cfg.MaxStale = 4 * time.Hour
 	old := time.Now().UTC().Add(-3 * time.Hour)
 	s.entries[0].started = old
 	s.record(0, old, sample(25), nil)
@@ -169,8 +296,9 @@ func TestCacheMissingCorruptAndExpired(t *testing.T) {
 		t.Fatal(err)
 	}
 	response, status := r.Snapshot(time.Now())
-	if status[0].State != "error" || len(response.Accounts[0].Windows) != 0 {
-		t.Fatal("expired cache displayed as fresh")
+	if status[0].State != "error" || status[0].Error != "cache_expired" || len(response.Accounts[0].Windows) != 0 ||
+		len(r.entries[0].reading.Windows) != 0 || len(r.entries[0].reading.Boosts) != 0 {
+		t.Fatal("expired cache restored on startup")
 	}
 	ready, _ := r.schedule(time.Now())
 	if len(ready) == 0 {
@@ -210,21 +338,14 @@ func TestCacheRejectsCorruptRetryDeadlines(t *testing.T) {
 		if err := s.saveCache(); err != nil {
 			t.Fatal(err)
 		}
-		b, err := os.ReadFile(c.CacheFile)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var disk cacheFile
-		if err := json.Unmarshal(b, &disk, jsonv1.FormatDurationAsNano(true)); err != nil {
-			t.Fatal(err)
-		}
+		disk := readCacheFile(t, c.CacheFile)
 		far := time.Date(2999, 1, 1, 0, 0, 0, 0, time.UTC)
 		if inflight {
 			disk.Entries[0].InflightUntil = far
 		} else {
 			disk.Entries[0].RetryAt = far
 		}
-		b, err = json.Marshal(disk, json.Deterministic(true), jsonv1.FormatDurationAsNano(true))
+		b, err := json.Marshal(disk, json.Deterministic(true), jsonv1.FormatDurationAsNano(true))
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -31,6 +31,7 @@ type entry struct {
 	failure                   string
 	refreshing                bool
 	retryAt                   time.Time
+	pendingResets             []time.Time
 }
 type Service struct {
 	cfg            config.Config
@@ -133,6 +134,7 @@ func (s *Service) record(i int, now time.Time, r quota.Reading, err error) {
 		return
 	}
 	e.reading = quota.Reading{Windows: slices.Clone(r.Windows), Boosts: maps.Clone(r.Boosts)}
+	e.pendingResets = nil
 	e.success = now
 	e.failure = ""
 }
@@ -178,7 +180,7 @@ func (s *Service) Snapshot(now time.Time) (quota.Response, []Status) {
 			} else {
 				a.Label += "（等待采集）"
 			}
-		case now.Sub(e.success) > s.cfg.MaxStale:
+		case len(e.reading.Windows) == 0 || now.Sub(e.success) > s.cfg.MaxStale:
 			status.State = "error"
 			a.Label += "（缓存过期）"
 			if status.Error == "" {
