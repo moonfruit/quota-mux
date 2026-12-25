@@ -22,6 +22,22 @@ func TestDefaultsAndIndependentKeys(t *testing.T) {
 	}
 }
 
+func TestGingkooSources(t *testing.T) {
+	c, err := Parse([]byte(`{"sources":[
+		{"id":"gingkoo","type":"gingkoo","api_key":"test-a"},
+		{"id":"other","type":"gingkoo","enabled":false,"api_key":""}
+	]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(c.Sources) != 2 || !c.Sources[0].Enabled || c.Sources[1].Enabled {
+		t.Fatal("wrong account defaults")
+	}
+	if s := c.Sources[0]; s.Label != "gingkoo" || s.ProviderInstanceID != "gingkoo" || s.APIKey != "test-a" || s.Endpoint != "" {
+		t.Fatal("wrong gingkoo identity, credential or endpoint")
+	}
+}
+
 func TestCachePathDefaultsAndResolution(t *testing.T) {
 	dir := t.TempDir()
 	homeDir := filepath.Join(dir, "home")
@@ -71,6 +87,11 @@ func TestRejectInvalidConfigWithoutLeakingSecrets(t *testing.T) {
 		"blank id":                      `{"sources":[{"id":" ","type":"antigravity"}]}`,
 		"unknown type":                  `{"sources":[{"id":"a","type":"secret-value"}]}`,
 		"missing key":                   `{"sources":[{"id":"a","type":"minimax"}]}`,
+		"missing gingkoo key":           `{"sources":[{"id":"a","type":"gingkoo"}]}`,
+		"invalid gingkoo key":           `{"sources":[{"id":"a","type":"gingkoo","api_key":"secret-value\r\nInjected"}]}`,
+		"obsolete gingkoo credential":   `{"sources":[{"id":"a","type":"gingkoo","api_key":"key","iam_token":"secret-value"}]}`,
+		"custom gingkoo endpoint":       `{"sources":[{"id":"a","type":"gingkoo","api_key":"secret-value","endpoint":"https://example.org/"}]}`,
+		"custom gingkoo binary":         `{"sources":[{"id":"a","type":"gingkoo","api_key":"secret-value","binary":"something"}]}`,
 		"header injection":              `{"sources":[{"id":"a","type":"minimax","api_key":"secret-value\r\nx:y"}]}`,
 		"public without token":          `{"listen":"0.0.0.0:8787"}`,
 		"hostname without token":        `{"listen":"localhost:8787"}`,

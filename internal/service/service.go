@@ -148,6 +148,8 @@ func errorCode(err error) string {
 		return "invalid_data"
 	case errors.Is(err, collect.ErrBusiness):
 		return "upstream_rejected"
+	case errors.Is(err, collect.ErrAuth):
+		return "auth_failed"
 	case errors.Is(err, collect.ErrHTTP):
 		return "http_failed"
 	case errors.Is(err, collect.ErrTooLarge):

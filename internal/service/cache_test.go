@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"quota-mux/internal/collect"
 	"quota-mux/internal/config"
 	"quota-mux/internal/quota"
 	"strings"
@@ -27,6 +28,61 @@ func readCacheFile(t *testing.T, path string) cacheFile {
 		t.Fatal(err)
 	}
 	return disk
+}
+
+func TestGingkooCacheIsolatedByAPIKey(t *testing.T) {
+	load := func(token string) config.Config {
+		t.Helper()
+		c, err := config.Parse([]byte(`{"sources":[{"id":"gingkoo","type":"gingkoo","api_key":"` + token + `"}]}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	c := load("first-credential")
+	c.CacheFile = filepath.Join(t.TempDir(), "cache.json")
+	s := New(c, nil)
+	now := time.Now().UTC()
+	s.entries[0].started = now
+	s.record(0, now, sample(25), nil)
+	if err := s.saveCache(); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(c.CacheFile)
+	if err != nil || strings.Contains(string(b), "first-credential") {
+		t.Fatal("expected a cache without credentials")
+	}
+	for key, want := range map[string]string{"first-credential": "ok", "changed-credential": "pending"} {
+		next := load(key)
+		next.CacheFile = c.CacheFile
+		restored := New(next, nil)
+		if err := restored.RestoreCache(); err != nil {
+			t.Fatal(err)
+		}
+		if _, status := restored.Snapshot(now); status[0].State != want {
+			t.Fatalf("got %s, want %s", status[0].State, want)
+		}
+	}
+}
+
+func TestGingkooAuthenticationFailureSurvivesRestart(t *testing.T) {
+	c := schedulingConfig()
+	c.CacheFile = filepath.Join(t.TempDir(), "cache.json")
+	c.Sources = []config.Source{{ID: "gingkoo", Type: "gingkoo", APIKey: "sample", Enabled: true}}
+	s := New(c, nil)
+	now := time.Now().UTC()
+	s.entries[0].started = now
+	s.record(0, now, quota.Reading{}, collect.ErrAuth)
+	if err := s.saveCache(); err != nil {
+		t.Fatal(err)
+	}
+	next := New(c, nil)
+	if err := next.RestoreCache(); err != nil {
+		t.Fatal(err)
+	}
+	if _, st := next.Snapshot(now); st[0].Error != "auth_failed" {
+		t.Fatalf("wrong error category: %+v", st[0])
+	}
 }
 
 func TestCacheExpiresWithoutRequestsOrProbes(t *testing.T) {

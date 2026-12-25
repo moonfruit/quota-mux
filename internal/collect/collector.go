@@ -13,6 +13,7 @@ import (
 	"quota-mux/internal/config"
 	"quota-mux/internal/quota"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -21,14 +22,16 @@ const maxOutput = 4 << 20
 var (
 	ErrInvalidData = errors.New("invalid upstream quota data")
 	ErrBusiness    = errors.New("upstream rejected quota request")
+	ErrAuth        = errors.New("upstream authentication failed")
 	ErrHTTP        = errors.New("upstream HTTP request failed")
 	ErrCommand     = errors.New("agy command failed")
 	ErrTooLarge    = errors.New("upstream response exceeds 4 MiB")
 )
 
 type Collector struct {
-	client       *http.Client
-	agyTransport *http.Transport
+	client          *http.Client
+	agyTransport    *http.Transport
+	gingkooSessions sync.Map // source ID -> *gingkooSession
 }
 
 func New() *Collector {
@@ -41,7 +44,10 @@ func New() *Collector {
 func (c *Collector) Collect(ctx context.Context, s config.Source) (quota.Reading, error) {
 	var r quota.Reading
 	var err error
-	if s.Type == "antigravity" {
+	switch s.Type {
+	case "gingkoo":
+		return c.collectGingkoo(ctx, s)
+	case "antigravity":
 		if err := c.checkAgyService(ctx); err != nil {
 			return quota.Reading{}, err
 		}
@@ -50,7 +56,7 @@ func (c *Collector) Collect(ctx context.Context, s config.Source) (quota.Reading
 		if err == nil {
 			r, err = parseAntigravity(b)
 		}
-	} else if s.Type == "minimax" || s.Type == "glm" {
+	case "minimax", "glm":
 		var b []byte
 		b, err = c.get(ctx, s)
 		if err == nil {
@@ -60,17 +66,29 @@ func (c *Collector) Collect(ctx context.Context, s config.Source) (quota.Reading
 				r, err = parseGLM(b)
 			}
 		}
-	} else {
+	default:
 		err = ErrInvalidData
 	}
 	return r, err
 }
 func (c *Collector) get(ctx context.Context, s config.Source) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.Endpoint, nil)
+	resp, err := c.request(ctx, http.MethodGet, s.Endpoint, s.APIKey, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	return readJSONResponse(ctx, resp)
+}
+
+// Never return a transport error containing a URL, ticket or credentials.
+func (c *Collector) request(ctx context.Context, method, address, bearer string, body io.Reader) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, method, address, body)
 	if err != nil {
 		return nil, ErrHTTP
 	}
-	req.Header.Set("Authorization", "Bearer "+s.APIKey)
+	if bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+bearer)
+	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := c.client.Do(req)
@@ -80,7 +98,10 @@ func (c *Collector) get(ctx context.Context, s config.Source) ([]byte, error) {
 		}
 		return nil, ErrHTTP
 	}
-	defer resp.Body.Close()
+	return resp, nil
+}
+
+func readJSONResponse(ctx context.Context, resp *http.Response) ([]byte, error) {
 	if resp.StatusCode != http.StatusOK {
 		return nil, ErrHTTP
 	}

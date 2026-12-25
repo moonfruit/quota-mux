@@ -133,7 +133,7 @@ func validCacheEntry(e cacheEntry, savedAt time.Time) bool {
 		return false
 	}
 	switch e.Failure {
-	case "", "timeout", "cancelled", "invalid_data", "upstream_rejected", "http_failed", "response_too_large", "command_failed", "probe_failed":
+	case "", "timeout", "cancelled", "invalid_data", "upstream_rejected", "auth_failed", "http_failed", "response_too_large", "command_failed", "probe_failed":
 	default:
 		return false
 	}

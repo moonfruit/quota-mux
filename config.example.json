@@ -19,6 +19,13 @@
       "label": "个人",
       "enabled": false,
       "api_key": ""
+    },
+    {
+      "id": "gingkoo",
+      "type": "gingkoo",
+      "label": "gingkoo",
+      "enabled": false,
+      "api_key": ""
     }
   ]
 }

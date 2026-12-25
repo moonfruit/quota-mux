@@ -4,6 +4,7 @@
 
 - **Antigravity**：采集前先与 agy 的服务地址 `daily-cloudcode-pa.googleapis.com:443` 建立 TLS 连接并校验证书，最多等待 3 秒。预检使用匿名连接，握手后立即关闭，不向服务发送 HTTP 请求。它遵循 `HTTPS_PROXY` 和 `NO_PROXY`，并移除代理 URL 中的用户名和密码；需要认证的代理可能导致预检失败。通过后由官方 `agy usage --json` 查询额度，失败时跳过本次采集并沿用缓存规则。
 - **MiniMax**：使用每个订阅源自己的 Token/Coding Plan Key，支持多个账号。
+- **gingkoo** 使用 GingkooIAM 访问令牌自动登录，采集每周 credits 额度，无需浏览器。
 - **GLM**：实验性适配 `bigmodel.cn`，支持多账号配置；没有真实 Key 验证，仅通过离线测试。
 
 不代理模型调用、不轮换 Key、不汇总对话 token 消耗。这里的“用量”指订阅限额的已用比例。
@@ -27,7 +28,7 @@ chmod 600 config.json
 
 ## 配置
 
-参见 [config.example.json](config.example.json)。所有凭据都保存在配置文件中：**不读取、不展开、不回退到环境变量**。`api_key` 必须是最终明文 Key，不能填写 `${VAR}`、SOPS 密文或 `.env` 路径。SOPS 解密与变量引用解析需在配置工具外完成。
+参见 [config.example.json](config.example.json)。所有凭据都保存在配置文件中，**不读取、不展开、不回退到环境变量**。`api_key` 必须填写实际凭据，不能填写 `${VAR}`、SOPS 密文或 `.env` 路径。SOPS 解密与变量引用解析需在配置工具外完成。
 
 服务字段：
 
@@ -53,21 +54,27 @@ chmod 600 config.json
 | 字段 | 说明 |
 | --- | --- |
 | `id` | 唯一、稳定的账号 ID，返回为 T3 Code 的 account.id |
-| `type` | `antigravity`、`minimax`、`glm` |
+| `type` | `antigravity`、`minimax`、`gingkoo`、`glm` |
 | `label` | 账号显示名称，默认使用 id。T3 Code 线程详情会同时显示实例名和账号名，实例名为 `MiniMax` 时可将账号名设为 `个人` 或 `团队` |
 | `enabled` | 默认 true；未配置凭据的示例来源默认 false |
-| `api_key` | MiniMax / GLM 启用时必填，每个账号独立 |
+| `api_key` | MiniMax、GLM、gingkoo 启用时必填，每个账号独立。gingkoo 填写 GingkooIAM 访问令牌原文，省略 `Bearer ` 前缀 |
 | `endpoint` | 可省略；MiniMax 默认 `https://www.minimaxi.com/v1/token_plan/remains`，GLM 默认 `https://bigmodel.cn/api/monitor/usage/quota/limit`。覆盖值要求 HTTPS，本机测试允许 HTTP loopback |
 | `binary` | 可省略；先从 PATH 查找 agy，找不到再尝试常见路径；不通过 shell 执行 |
 | `provider_instance_id` | 可选，省略时默认使用 `id`；显式值覆盖默认，显式空字符串表示不关联 provider |
 
-支持多个 MiniMax / GLM 条目，例如 `minimax-personal`、`minimax-team`。账号状态和缓存按源隔离。Antigravity 使用本机 agy 的登录状态，多份相同 binary 配置并不代表多个登录账号，初期不做账号切换。
+MiniMax、gingkoo 和 GLM 支持多账号，每个账号使用不同的源 ID，状态和缓存按源隔离。Antigravity 使用本机 agy 的登录状态，多份相同 binary 配置并不代表多个登录账号，初期不做账号切换。
 
-`api_token` 为空时只允许监听字面量 loopback IP。跨机器使用必须设置 token，远程访问时在服务前配置 HTTPS；本服务自身不提供 TLS。配置中的 Key 只发往指定来源，不跟随上游 HTTP 重定向。
+`api_token` 为空时只允许监听字面量 loopback IP。跨机器使用必须设置 token，远程访问时在服务前配置 HTTPS。本服务自身不提供 TLS。配置中的凭据只发往指定来源，HTTP 客户端不自动跟随重定向。
 
 省略 `binary` 时，查找顺序为 PATH → `/opt/homebrew/bin/agy` → `/usr/local/bin/agy` → `/usr/bin/agy` → `~/.local/bin/agy` → `~/bin/agy`，跳过不存在或不可执行的文件。显式配置 `binary` 时只使用指定值，失败不会偷偷换成另一份程序。
 
 解析会拒绝未知字段、重复 JSON 键、null、重复源 ID、非法时长与缺少凭据。刷新间隔须满足 `refresh_interval <= active_refresh_interval <= idle_refresh_interval`。真实配置已在 `.gitignore` 中忽略；不要将它加入版本控制。
+
+### gingkoo
+
+在 [GingkooIAM 访问令牌](https://iam.gingkoo.com/security/tokens) 页面为 quota-mux 单独创建令牌。将示例中的 `gingkoo` 条目加入本地配置的 `sources`，把访问令牌填入 `api_key`，将 `enabled` 改为 `true` 后重启。模型 API Key 无法用于这项查询。该来源使用固定的 HTTPS 地址，不支持自定义 `endpoint`。
+
+首次采集时，quota-mux 只向 GingkooIAM 的 OIDC 授权入口发送 IAM 令牌，逐步校验跳转地址和 `state`，再用一次性票据换取门户会话。查询 `/portal-api/credits` 时只发送门户令牌。会话按账号在内存中复用，不写入磁盘。已观测到的有效期为 8 小时，实际以门户响应为准。已有会话被拒绝时，本次采集最多重新登录一次。若 IAM 令牌过期或被撤销，需替换配置中的令牌并重启。
 
 ## 接入 T3 Code
 
@@ -125,7 +132,7 @@ URL 由 **T3 Code 服务端**请求；如果 T3 Code 在另一台机器，127.0.
 
 服务按最后一次成功采集的时间计算缓存年龄。超过 `max_stale`（默认 2 小时）后，即使没有用量请求或后续采集一直失败，也会自动清除内存和磁盘中的用量窗口及加成。停机期间过期的数据会在下次启动时清理。服务保留最近成功和尝试时间、失败状态、待处理的重置时间及重试期限。清理不会额外请求上游，调长 `max_stale` 也无法恢复已清除的用量。
 
-缓存不保存 API Key、API Token 或完整订阅源配置，以来源 ID、类型、Key、endpoint、binary 的摘要区分账号。服务启动时只恢复与当前启用来源匹配的记录。已删除、停用或因上述字段变化而无法匹配的记录，会在首次成功写入缓存时移除。修改 label 或 provider 关联不会丢失有效用量。文件缺失、损坏或无法读取时回退到采集，写入失败时继续使用内存缓存并输出脱敏警告。
+缓存不保存任何明文凭据或完整订阅源配置，以来源 ID、类型、API Key 或 IAM 令牌、endpoint、binary 的摘要区分账号。服务启动时只恢复与当前启用来源匹配的记录。已删除、停用或因上述字段变化而无法匹配的记录，会在首次成功写入缓存时移除。修改 label 或 provider 关联不会丢失有效用量。文件缺失、损坏或无法读取时回退到采集，写入失败时继续使用内存缓存并输出脱敏警告。
 
 默认缓存保存在用户缓存目录，不写入项目目录。每个配置应由一个 quota-mux 进程使用，多个配置请指定各自的缓存路径。旧版配置目录中的 `.quota-mux-cache.json` 不会自动迁移；需要继续使用时显式配置该路径。Antigravity 在相同 CLI 路径下切换登录账号无法仅凭配置识别，此时应先停止服务并删除对应磁盘缓存，再启动采集。
 
@@ -160,13 +167,14 @@ T3 Code HTTP 协议没有单账号错误字段，因此通过标签标记状态�
 - 缓存过期 / 从未成功：`（缓存过期）` / `（采集失败）`，窗口为空。
 - 恢复成功：显示原始标签。
 
-`/v1/status` 的 state 为 `pending` / `ok` / `stale` / `error`，error 是 `timeout`、`http_failed`、`upstream_rejected`、`invalid_data`、`response_too_large`、`command_failed` 等固定分类。不会返回上游错误正文、命令 stderr 或凭据。
+`/v1/status` 的 state 为 `pending` / `ok` / `stale` / `error`，error 是 `timeout`、`http_failed`、`auth_failed`、`upstream_rejected`、`invalid_data`、`response_too_large`、`command_failed` 等固定分类。不会返回上游错误正文、命令 stderr 或凭据。
 
 ## 额度口径
 
 - **Antigravity**：`(1 - remaining_fraction) × 100`，读取结构化 `command.data.groups[].buckets[]`。已知窗口按 `Gemini · 5h`、`Gemini · Weekly`、`Claude · 5h`、`Claude · Weekly` 展示，额外未知窗口保留在后面；原窗口 ID 不变。weekly 为周窗口，5h 为 session；1970-01-01 的重置时间不输出。
 - **MiniMax**：`100 - current_*_remaining_percent`，即当前总额度的已用比例。加成 `*_boost_permille` 保留在诊断接口，例如 1500 表示基础额度的 1.5 倍；不能把按基础额度算出的 150% 直接发给 T3 Code（其范围为 0–100）。废弃的 *_count 字段不参与计算。优先根据 start_time / end_time 识别窗口长度，当前实测 general 为 5h、video 为 24h，24h 使用 kind=other；缺少窗口边界时按旧接口的 5h 口径。剩余毫秒换算为采集时刻的绝对重置时间。
   General 的 5 小时和周额度分别显示为 `Session` 和 `Weekly`，方便 T3 Code 并排展示。其他窗口保留模型组名称，例如 `Video · 24h` 和 `Video · Weekly`。
+- **gingkoo** 每个账号读取一个有效的 7 天窗口（`data.limits` 中的 `status=active`、`window_size=604800`），展示为 `Weekly`。按 `used / credit_amount × 100` 计算已用比例，保留小数，最高显示 100%。重置时间取自 `reset_at`，转换为 UTC。没有有效周窗口或出现多个有效周窗口时报告采集失败。
 - **GLM**：`(usage - remaining) / usage × 100`，unit=3 为小时窗口、unit=6 为周窗口；不使用 percentage 字段。其余窗口暂不支持，数据无效时返回采集失败。
 
 MiniMax 默认端点为 `https://www.minimaxi.com/v1/token_plan/remains`，依据[官方 Token Plan FAQ](https://platform.minimaxi.com/subscribe/coding-plan)。它取代初期设计参考脚本中的旧路径；旧响应结构仍可解析，也可显式配置其他 endpoint，但未验证的站点不承诺可用。GLM 默认端点为 `https://bigmodel.cn/api/monitor/usage/quota/limit`。

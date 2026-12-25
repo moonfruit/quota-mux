@@ -87,14 +87,14 @@ func Parse(b []byte) (Config, error) {
 		return bad("configuration must be a JSON object with lowercase keys, without duplicate keys or null values")
 	}
 	var raw struct {
-		Listen                string            `json:"listen"`
-		APIToken              string            `json:"api_token"`
-		RefreshInterval       string            `json:"refresh_interval"`
-		ActiveRefreshInterval string            `json:"active_refresh_interval"`
-		IdleRefreshInterval   string            `json:"idle_refresh_interval"`
-		ActivityWindow        string            `json:"activity_window"`
-		Timeout               string            `json:"timeout"`
-		MaxStale              string            `json:"max_stale"`
+		Listen                string           `json:"listen"`
+		APIToken              string           `json:"api_token"`
+		RefreshInterval       string           `json:"refresh_interval"`
+		ActiveRefreshInterval string           `json:"active_refresh_interval"`
+		IdleRefreshInterval   string           `json:"idle_refresh_interval"`
+		ActivityWindow        string           `json:"activity_window"`
+		Timeout               string           `json:"timeout"`
+		MaxStale              string           `json:"max_stale"`
 		CacheFile             *string          `json:"cache_file"`
 		Sources               []jsontext.Value `json:"sources"`
 	}
@@ -187,12 +187,18 @@ func Parse(b []byte) (Config, error) {
 			if s.Binary != "" && !validText(s.Binary) {
 				return fail("invalid binary")
 			}
-		case "minimax", "glm":
+		case "minimax", "glm", "gingkoo":
 			if s.Binary != "" {
 				return fail("binary is only supported for antigravity")
 			}
-			if (s.Enabled && s.APIKey == "") || (s.APIKey != "" && !validSecret(s.APIKey)) {
+			if (s.Enabled || s.APIKey != "") && !validSecret(s.APIKey) {
 				return fail("api_key is required and must be a valid header value")
+			}
+			if s.Type == "gingkoo" {
+				if s.Endpoint != "" {
+					return fail("gingkoo does not support a custom endpoint")
+				}
+				break
 			}
 			if s.Endpoint == "" {
 				if s.Type == "minimax" {
