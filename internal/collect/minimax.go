@@ -89,7 +89,8 @@ func parseMiniMax(b []byte, now time.Time) (quota.Reading, error) {
 			id := m.Name + "-" + w.id
 			var label string
 			switch id {
-			case "general-5h":
+			case "general-4h", "general-5h":
+				w.kind = "session"
 				label = "Session"
 			case "general-weekly":
 				label = "Weekly"

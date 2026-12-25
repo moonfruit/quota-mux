@@ -66,7 +66,7 @@ func TestMiniMaxNormalizesBoostAndMilliseconds(t *testing.T) {
 
 func TestMiniMaxWindowLabels(t *testing.T) {
 	b := []byte(`{"base_resp":{"status_code":0},"model_remains":[
-		{"model_name":"general","current_interval_remaining_percent":75,"current_weekly_remaining_percent":40},
+		{"model_name":"general","start_time":0,"end_time":18000000,"current_interval_remaining_percent":75,"current_weekly_remaining_percent":40},
 		{"model_name":"video","start_time":0,"end_time":86400000,"current_interval_remaining_percent":90,"current_weekly_remaining_percent":80},
 		{"model_name":"audio","current_interval_remaining_percent":100,"current_weekly_remaining_percent":90}
 	]}`)
@@ -89,6 +89,26 @@ func TestMiniMaxWindowLabels(t *testing.T) {
 		if w.ID != want[i].id || w.Kind != want[i].kind || w.Label != want[i].label {
 			t.Errorf("window %d: got %q %q %q, want %v", i, w.ID, w.Kind, w.Label, want[i])
 		}
+	}
+}
+
+func TestMiniMaxFourHourGeneralSession(t *testing.T) {
+	b := []byte(`{"base_resp":{"status_code":0},"model_remains":[
+		{"model_name":"general","start_time":72000000,"end_time":86400000,"current_interval_remaining_percent":75,"remains_time":3600000},
+		{"model_name":"audio","start_time":72000000,"end_time":86400000,"current_interval_remaining_percent":90}
+	]}`)
+	r, err := parseMiniMax(b, time.Unix(23*3600, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r.Windows) != 2 {
+		t.Fatal(r.Windows)
+	}
+	if w := r.Windows[0]; w.ID != "general-4h" || w.Kind != "session" || w.Label != "Session" || w.UsedPercent != 25 || w.ResetsAt != "1970-01-02T00:00:00Z" {
+		t.Errorf("unexpected General session: %+v", w)
+	}
+	if w := r.Windows[1]; w.Kind != "other" || w.Label != "Audio · 4h" {
+		t.Errorf("unexpected audio window: %+v", w)
 	}
 }
 
