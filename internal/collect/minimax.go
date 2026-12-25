@@ -93,6 +93,10 @@ func parseMiniMax(b []byte, now time.Time) (quota.Reading, error) {
 				label = "Session"
 			case "general-weekly":
 				label = "Weekly"
+			case "video-24h":
+				label = "Video 24h"
+			case "video-weekly":
+				label = "Video 7d"
 			default:
 				period := w.id
 				if period == "weekly" {

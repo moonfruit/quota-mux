@@ -64,11 +64,11 @@ func TestMiniMaxNormalizesBoostAndMilliseconds(t *testing.T) {
 	}
 }
 
-func TestMiniMaxShortLabelsOnlyForGeneralSessionAndWeek(t *testing.T) {
+func TestMiniMaxWindowLabels(t *testing.T) {
 	b := []byte(`{"base_resp":{"status_code":0},"model_remains":[
 		{"model_name":"general","current_interval_remaining_percent":75,"current_weekly_remaining_percent":40},
 		{"model_name":"video","start_time":0,"end_time":86400000,"current_interval_remaining_percent":90,"current_weekly_remaining_percent":80},
-		{"model_name":"audio","current_interval_remaining_percent":100}
+		{"model_name":"audio","current_interval_remaining_percent":100,"current_weekly_remaining_percent":90}
 	]}`)
 	r, err := parseMiniMax(b, time.Now())
 	if err != nil {
@@ -77,9 +77,10 @@ func TestMiniMaxShortLabelsOnlyForGeneralSessionAndWeek(t *testing.T) {
 	want := []struct{ id, kind, label string }{
 		{"general-5h", "session", "Session"},
 		{"general-weekly", "weekly", "Weekly"},
-		{"video-24h", "other", "Video · 24h"},
-		{"video-weekly", "weekly", "Video · Weekly"},
+		{"video-24h", "other", "Video 24h"},
+		{"video-weekly", "weekly", "Video 7d"},
 		{"audio-5h", "session", "Audio · 5h"},
+		{"audio-weekly", "weekly", "Audio · Weekly"},
 	}
 	if len(r.Windows) != len(want) {
 		t.Fatal(r.Windows)
@@ -141,7 +142,7 @@ func TestMiniMaxDistinguishesDailyVideoWindow(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	if r.Windows[0].Kind != "other" || r.Windows[0].Label != "Video · 24h" || r.Windows[0].ID != "video-24h" {
+	if r.Windows[0].Kind != "other" || r.Windows[0].Label != "Video 24h" || r.Windows[0].ID != "video-24h" {
 		t.Fatal("daily video quota mislabeled as 5h", r)
 	}
 }

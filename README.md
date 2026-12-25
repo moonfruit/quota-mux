@@ -173,7 +173,7 @@ T3 Code HTTP 协议没有单账号错误字段，因此通过标签标记状态�
 
 - **Antigravity**：`(1 - remaining_fraction) × 100`，读取结构化 `command.data.groups[].buckets[]`。已知窗口按 `Gemini · 5h`、`Gemini · Weekly`、`Claude · 5h`、`Claude · Weekly` 展示，额外未知窗口保留在后面；原窗口 ID 不变。weekly 为周窗口，5h 为 session；1970-01-01 的重置时间不输出。
 - **MiniMax**：`100 - current_*_remaining_percent`，即当前总额度的已用比例。加成 `*_boost_permille` 保留在诊断接口，例如 1500 表示基础额度的 1.5 倍；不能把按基础额度算出的 150% 直接发给 T3 Code（其范围为 0–100）。废弃的 *_count 字段不参与计算。优先根据 start_time / end_time 识别窗口长度，当前实测 general 为 5h、video 为 24h，24h 使用 kind=other；缺少窗口边界时按旧接口的 5h 口径。剩余毫秒换算为采集时刻的绝对重置时间。
-  General 的 5 小时和周额度分别显示为 `Session` 和 `Weekly`，方便 T3 Code 并排展示。其他窗口保留模型组名称，例如 `Video · 24h` 和 `Video · Weekly`。
+  General 的 5 小时和周额度分别显示为 `Session` 和 `Weekly`，方便 T3 Code 并排展示。视频的 24 小时和周额度分别显示为 `Video 24h` 和 `Video 7d`。
 - **gingkoo** 每个账号读取一个有效的 7 天窗口（`data.limits` 中的 `status=active`、`window_size=604800`），展示为 `Weekly`。按 `used / credit_amount × 100` 计算已用比例，保留小数，最高显示 100%。重置时间取自 `reset_at`，转换为 UTC。没有有效周窗口或出现多个有效周窗口时报告采集失败。
 - **GLM**：`(usage - remaining) / usage × 100`，unit=3 为小时窗口、unit=6 为周窗口；不使用 percentage 字段。其余窗口暂不支持，数据无效时返回采集失败。
 
